@@ -196,7 +196,9 @@
     if (mine !== renderId) return;
     const v = data.video;
     const start = !v.watched && v.progress > 30 ? Math.floor(v.progress) : 0;
-    const src = "https://www.youtube-nocookie.com/embed/" + encodeURIComponent(vid) + "?" + new URLSearchParams({
+    // The plain youtube.com embed, not youtube-nocookie: it can use the browser's YouTube sign-in,
+    // which YouTube asks for when it takes the network for a bot.
+    const src = "https://www.youtube.com/embed/" + encodeURIComponent(vid) + "?" + new URLSearchParams({
       enablejsapi: 1, rel: 0, playsinline: 1, origin: location.origin, ...(start ? { start } : {}) });
     const side = [...data.more, ...data.related];
     view.innerHTML = `<div class="watch"><div>

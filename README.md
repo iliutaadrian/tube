@@ -48,7 +48,8 @@ Three honest reasons:
 | 📱 **Installable** | A web app manifest, icons and a service worker. Over HTTPS it installs to the home screen and the app shell opens even when the server is unreachable. |
 | 🔒 **One token** | Every `/api` route needs the app token from `tube.json`. You paste it once per browser. |
 
-- Videos play through the `youtube-nocookie.com` embed.
+- Videos play through the `youtube.com` embed, so the player can use the browser's YouTube sign-in.
+- **"Sign in to confirm you're not a bot"**: YouTube sometimes flags the home IP. Set `"cookies": "../data/youtube-cookies.txt"` in `tube.json` and put a signed-in Netscape cookie file there (YouTube lines only); every `yt-dlp` call then uses it. In the player, allow cross-site cookies for the Tube site (Brave: Shields, "All cookies allowed").
 - Lists grow only when you press "Show more".
 
 <div align="center">

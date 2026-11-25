@@ -130,9 +130,9 @@ def channel_url(text):
     raise HttpError(400, "Give a YouTube channel URL, an @handle or a UC... channel id")
 
 
-def ytdlp_list(binary, url, limit=None):
+def ytdlp_list(ytdlp, url, limit=None):
     """List a channel's uploads, newest first: {"id", "name", "entries": [{vid, title, duration}]}."""
-    cmd = [binary, "--flat-playlist", "--no-warnings", "-J"]
+    cmd = [*ytdlp, "--flat-playlist", "--no-warnings", "-J"]
     if limit:
         cmd += ["--playlist-end", str(limit)]
     out = subprocess.run(cmd + ["--", url], capture_output=True, text=True, timeout=600)
@@ -144,9 +144,9 @@ def ytdlp_list(binary, url, limit=None):
     return {"id": data.get("channel_id"), "name": data.get("channel") or data.get("uploader"), "entries": entries}
 
 
-def ytdlp_search(binary, query, limit):
+def ytdlp_search(ytdlp, query, limit):
     """YouTube's own search results for a phrase, in its order, without Shorts and live streams."""
-    out = subprocess.run([binary, "--flat-playlist", "--no-warnings", "-J", "--", f"ytsearch{int(limit)}:{query}"],
+    out = subprocess.run([*ytdlp, "--flat-playlist", "--no-warnings", "-J", "--", f"ytsearch{int(limit)}:{query}"],
                          capture_output=True, text=True, timeout=120)
     if out.returncode != 0:
         raise RuntimeError((out.stderr or "yt-dlp failed").strip()[-300:])
@@ -163,11 +163,11 @@ def ytdlp_search(binary, query, limit):
     return found
 
 
-def ytdlp_download(binary, vid, dest, tmp, height=720):
+def ytdlp_download(ytdlp, vid, dest, tmp, height=720):
     """Download one video the way the Pinchflat "plex" profile does: H.264/AAC mp4 at up to `height`,
     metadata and cover embedded, a -thumb.jpg beside it. Returns the final file path."""
     name = "%(channel)s %(title)s"
-    cmd = [binary, "--no-playlist", "--no-warnings", "--no-progress",
+    cmd = [*ytdlp, "--no-playlist", "--no-warnings", "--no-progress",
            "-S", f"res:{int(height)},vcodec:h264,acodec:m4a", "--remux-video", "mp4",
            "--embed-metadata", "--embed-thumbnail", "--write-thumbnail", "--convert-thumbnails", "jpg",
            "-P", dest, "-P", "temp:" + tmp,  # partial files stay out of the Plex folder
@@ -180,9 +180,9 @@ def ytdlp_download(binary, vid, dest, tmp, height=720):
     return lines[-1]
 
 
-def ytdlp_describe(binary, vid):
+def ytdlp_describe(ytdlp, vid):
     """The uploader's description plus upload date (YYYYMMDD) and views. No download."""
-    out = subprocess.run([binary, "--skip-download", "--no-playlist", "--no-warnings",
+    out = subprocess.run([*ytdlp, "--skip-download", "--no-playlist", "--no-warnings",
                           "--print", "%(.{description,upload_date,view_count})j",
                           "--", f"https://www.youtube.com/watch?v={vid}"], capture_output=True, text=True, timeout=120)
     if out.returncode != 0 or not out.stdout.strip():
@@ -227,17 +227,20 @@ def sub_card(row):
 class App:
     def __init__(self, cfg, list_channel=None, rss=None, download=None, describe=None, search=None):
         self.cfg = cfg
+        # The yt-dlp command every call starts with. A signed-in cookie file gets past YouTube's
+        # "confirm you're not a bot" wall; yt-dlp writes refreshed cookies back to it.
+        ytdlp = [cfg.get("ytdlp", "yt-dlp")] + (["--cookies", cfg["cookies"]] if cfg.get("cookies") else [])
         self.state_path = os.path.join(cfg["data_dir"], "state.db")
-        self.list_channel = list_channel or (lambda url, limit: ytdlp_list(cfg.get("ytdlp", "yt-dlp"), url, limit))
+        self.list_channel = list_channel or (lambda url, limit: ytdlp_list(ytdlp, url, limit))
         self.rss = rss or fetch_rss
         self.refresh_lock = threading.Lock()
         self.download_dir = cfg.get("download_dir")
         self.download = download or (lambda vid: ytdlp_download(
-            cfg.get("ytdlp", "yt-dlp"), vid, self.download_dir,
+            ytdlp, vid, self.download_dir,
             os.path.join(cfg["data_dir"], "download-tmp"), cfg.get("download_height", 720)))
         self.download_wake = threading.Event()
-        self.describe = describe or (lambda vid: ytdlp_describe(cfg.get("ytdlp", "yt-dlp"), vid))
-        self.search_youtube = search or (lambda query, limit: ytdlp_search(cfg.get("ytdlp", "yt-dlp"), query, limit))
+        self.describe = describe or (lambda vid: ytdlp_describe(ytdlp, vid))
+        self.search_youtube = search or (lambda query, limit: ytdlp_search(ytdlp, query, limit))
         with self.connect() as con:
             con.executescript(STATE_SCHEMA)
 
@@ -828,6 +831,8 @@ def load_config():
     with open(path, encoding="utf-8") as f:
         cfg = json.load(f)
     cfg["data_dir"] = os.path.normpath(os.path.join(os.path.dirname(path), cfg.get("data_dir", "../data")))
+    if cfg.get("cookies"):
+        cfg["cookies"] = os.path.normpath(os.path.join(os.path.dirname(path), cfg["cookies"]))
     if not cfg.get("token"):
         raise SystemExit("tube.json needs a token")
     return cfg
