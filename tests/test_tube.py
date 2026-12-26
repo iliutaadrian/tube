@@ -1,5 +1,6 @@
-"""In-process tests: no sockets, no network. Run: python3 -m unittest discover -s tests"""
+"""In-process tests: no network beyond loopback. Run: python3 -m unittest discover -s tests"""
 import os
+import socket
 import sys
 import tempfile
 import time
@@ -20,6 +21,15 @@ def vid(i):
 def hit(prefix, i):
     return {"vid": f"{prefix}{i:08d}"[:11], "title": f"{prefix} video {i}", "channel": "Maker", "channel_id": "UCmaker",
             "duration": 600.0, "views": 1000 + i}
+
+
+class ServerTest(unittest.TestCase):
+    def test_a_page_can_open_its_connections_at_once(self):
+        server = tube.Server(("127.0.0.1", 0), tube.make_handler(None))  # nobody accepts yet, so all of them queue
+        self.addCleanup(server.server_close)
+        for _ in range(80):
+            client = socket.create_connection(server.server_address, timeout=2)
+            self.addCleanup(client.close)
 
 
 class TubeTest(unittest.TestCase):
