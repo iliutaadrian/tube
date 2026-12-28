@@ -19,12 +19,18 @@ class TubeCase(unittest.TestCase):
         clock = mock.patch.object(tube.time, "time", lambda: self.now)
         clock.start()
         self.addCleanup(clock.stop)
-        self.listed, self.feed, self.results, self.searched = {}, {}, [], []
+        self.listed, self.feed = {}, {}
+        self.results, self.searched = [], []
+        self.about, self.asked = {}, []
         self.start()
 
     def start(self):
         self.app = tube.App({"data_dir": self.dir.name}, list_channel=lambda url, limit: self.listed,
-                            rss=lambda channel_id: self.feed, search=self.search_youtube)
+                            rss=lambda channel_id: self.feed, search=self.search_youtube, describe=self.describe)
+
+    def describe(self, vid):
+        self.asked.append(vid)
+        return self.about[vid]
 
     def search_youtube(self, query, limit):
         self.searched.append(query)
@@ -32,20 +38,23 @@ class TubeCase(unittest.TestCase):
             raise self.results
         return self.results
 
-    def follow(self, name, *ages, titles=None, dated=True):
-        """Subscribe to a channel with an upload for each age in days, newest first. Returns their ids."""
+    def follow(self, name, *ages, titles=None, in_feed=None):
+        """Subscribe to a channel with an upload for each age in days, newest first. Returns their ids.
+        Its feed has exact dates for all of them, or for the first few."""
         key = name.replace(" ", "")
         vids = [f"{key[:6]:-<6}{n:05}" for n in range(len(ages))]
         titles = titles or ["Dovetail jig, part " + vid for vid in vids]
-        self.listed = {"id": f"UC{key:-<22}", "name": name,
-                       "entries": [{"vid": vid, "title": title, "duration": 754} for vid, title in zip(vids, titles)]}
-        self.feed = {vid: (int(self.now - age * DAY), 900, "Plans") for vid, age in zip(vids, ages)} if dated else {}
+        self.listed = {"id": f"UC{key:-<22}", "name": name, "entries": [
+            {"vid": vid, "title": title, "duration": 754, "published": int(self.now - age * DAY) // DAY * DAY}
+            for vid, title, age in zip(vids, titles, ages)]}
+        self.feed = {vid: (int(self.now - age * DAY), 900, "Plans") for vid, age in zip(vids[:in_feed], ages)}
         self.app.subscribe(self.listed["id"])
         return vids
 
     def youtube_finds(self, *vids):
         self.results = [{"vid": vid, "title": "Lighthouse, part " + vid, "channel": "Sea Stories",
-                         "channel_id": "UCseaSeaSeaSeaSeaSeaSeaA", "duration": 1201, "views": 462310} for vid in vids]
+                         "channel_id": "UCseaSeaSeaSeaSeaSeaSeaA", "duration": 1201, "views": 462310,
+                         "published": self.now - 21 * DAY} for vid in vids]
 
     def find(self, *vids):
         """These videos were search results."""

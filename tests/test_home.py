@@ -86,7 +86,7 @@ class NewUploads(TubeCase):
         self.assertEqual(self.shelf("subs"), [left])
 
     def test_an_estimated_date_is_not_shown(self):
-        self.follow("BenchNotes", 1, 2, dated=False)
+        self.follow("BenchNotes", 1, 2, in_feed=0)
         self.assertEqual(self.shelf("subs"), [])
 
 

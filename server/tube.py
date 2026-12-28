@@ -73,7 +73,7 @@ CREATE TABLE IF NOT EXISTS sub_videos (
   vid TEXT PRIMARY KEY,
   channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
   title TEXT NOT NULL, duration REAL, views INTEGER,
-  published INTEGER,              -- exact upload time when the channel feed gave one
+  published INTEGER,              -- upload time, or YouTube's rounded age as a time when date_approx is 1
   sort_key REAL NOT NULL,         -- upload time, or an order-preserving estimate
   date_approx INTEGER NOT NULL    -- 1 when sort_key is an estimate
 );
@@ -91,7 +91,8 @@ CREATE TABLE IF NOT EXISTS interests (
 );
 CREATE TABLE IF NOT EXISTS found_videos (  -- videos YouTube search returned, for an interest or the search box
   vid TEXT PRIMARY KEY, title TEXT NOT NULL, channel TEXT, channel_id TEXT, duration REAL, views INTEGER,
-  found_at INTEGER NOT NULL
+  found_at INTEGER NOT NULL,
+  published INTEGER               -- upload time, mostly YouTube's rounded age as a time
 );
 CREATE TABLE IF NOT EXISTS interest_videos (
   interest_id INTEGER NOT NULL REFERENCES interests(id) ON DELETE CASCADE,
@@ -109,10 +110,10 @@ CREATE TABLE IF NOT EXISTS downloads (
 
 # What flags() reads.
 STATE_COLUMNS = "s.liked, s.later, s.hidden, s.watched_at, s.progress, s.duration AS seen_duration, s.seen_at"
-FOUND_SELECT = f"""SELECT v.vid, v.title, v.channel, v.channel_id, v.duration, v.views, {STATE_COLUMNS}
+FOUND_SELECT = f"""SELECT v.vid, v.title, v.channel, v.channel_id, v.duration, v.views, v.published, {STATE_COLUMNS}
   FROM found_videos v LEFT JOIN state s ON s.vid = v.vid"""
 SUB_SELECT = f"""SELECT v.vid, v.title, c.name AS channel, v.channel_id, v.duration, v.views, v.published,
-  v.date_approx, {STATE_COLUMNS}
+  {STATE_COLUMNS}
   FROM sub_videos v JOIN channels c ON c.id = v.channel_id LEFT JOIN state s ON s.vid = v.vid"""
 # Conditions on the state table alone.
 SEEN = "(watched_at IS NOT NULL OR progress > 0)"
@@ -142,6 +143,10 @@ def channel_url(text):
     raise HttpError(400, "Give a YouTube channel URL, an @handle or a UC... channel id")
 
 
+# Many videos in one request. YouTube tells their age rounded ("3 weeks ago"), yt-dlp turns that into a timestamp.
+FLAT_LIST = ["--flat-playlist", "--no-warnings", "-J", "--extractor-args", "youtubetab:approximate_date"]
+
+
 def run_ytdlp(cmd, timeout):
     """The output of a yt-dlp command. A failure is raised with YouTube's own reason, short enough to show."""
     try:
@@ -155,20 +160,20 @@ def run_ytdlp(cmd, timeout):
 
 
 def ytdlp_list(ytdlp, url, limit=None):
-    """List a channel's uploads, newest first: {"id", "name", "entries": [{vid, title, duration}]}."""
-    cmd = [*ytdlp, "--flat-playlist", "--no-warnings", "-J"]
+    """List a channel's uploads, newest first: {"id", "name", "entries": [{vid, title, duration, published}]}."""
+    cmd = [*ytdlp, *FLAT_LIST]
     if limit:
         cmd += ["--playlist-end", str(limit)]
     data = json.loads(run_ytdlp(cmd + ["--", url], timeout=600))
-    entries = [{"vid": e["id"], "title": e.get("title") or "", "duration": e.get("duration")}
+    entries = [{"vid": e["id"], "title": e.get("title") or "", "duration": e.get("duration"),
+                "published": e.get("timestamp")}
                for e in data.get("entries") or [] if e and VID_RE.fullmatch(e.get("id") or "")]
     return {"id": data.get("channel_id"), "name": data.get("channel") or data.get("uploader"), "entries": entries}
 
 
 def ytdlp_search(ytdlp, query, limit):
     """YouTube's own search results for a phrase, in its order, without Shorts and live streams."""
-    out = run_ytdlp([*ytdlp, "--flat-playlist", "--no-warnings", "-J", "--", f"ytsearch{int(limit)}:{query}"],
-                    timeout=30)
+    out = run_ytdlp([*ytdlp, *FLAT_LIST, "--", f"ytsearch{int(limit)}:{query}"], timeout=30)
     found = []
     for e in json.loads(out).get("entries") or []:
         if not e or not VID_RE.fullmatch(e.get("id") or "") or "/shorts/" in (e.get("url") or ""):
@@ -178,7 +183,7 @@ def ytdlp_search(ytdlp, query, limit):
         views = e.get("view_count")
         found.append({"vid": e["id"], "title": e.get("title") or "", "channel": e.get("channel") or e.get("uploader"),
                       "channel_id": e.get("channel_id"), "duration": e["duration"],
-                      "views": views if isinstance(views, int) else None})
+                      "views": views if isinstance(views, int) else None, "published": e.get("timestamp")})
     return found
 
 
@@ -196,11 +201,11 @@ def ytdlp_download(ytdlp, vid, dest, tmp, height=720):
 
 
 def ytdlp_describe(ytdlp, vid):
-    """The uploader's description plus upload date (YYYYMMDD) and views. No download."""
+    """The uploader's description plus upload date (YYYYMMDD), exact upload time and views. No download."""
     # Nothing is played here, so yt-dlp need not unlock the video formats: that is most of its work.
     out = run_ytdlp([*ytdlp, "--skip-download", "--no-playlist", "--no-warnings",
                      "--no-js-runtimes", "--extractor-args", "youtube:skip=hls,dash",
-                     "--print", "%(.{description,upload_date,view_count})j",
+                     "--print", "%(.{description,upload_date,timestamp,view_count})j",
                      "--", f"https://www.youtube.com/watch?v={vid}"], timeout=120)
     return json.loads(out.splitlines()[-1])
 
@@ -251,13 +256,14 @@ def flags(row):
 
 def found_card(row):
     return {"vid": row["vid"], "source": "yt", "title": row["title"], "channel": row["channel"],
-            "channel_id": None, "duration": row["duration"], "views": row["views"], "published": None, **flags(row)}
+            "channel_id": None, "duration": row["duration"], "views": row["views"],
+            "published": row["published"], **flags(row)}
 
 
 def sub_card(row):
     return {"vid": row["vid"], "source": "sub", "title": row["title"], "channel": row["channel"],
             "channel_id": row["channel_id"], "duration": row["duration"], "views": row["views"],
-            "published": None if row["date_approx"] else row["published"], **flags(row)}
+            "published": row["published"], **flags(row)}
 
 
 class App:
@@ -279,8 +285,9 @@ class App:
         self.search_youtube = search or (lambda query, limit: ytdlp_search(ytdlp, query, limit))
         with self.connect() as con:
             con.executescript(STATE_SCHEMA)
-            if "seen_at" not in [r["name"] for r in con.execute("PRAGMA table_info(state)")]:
-                con.execute("ALTER TABLE state ADD COLUMN seen_at INTEGER")
+            for table, column in (("state", "seen_at"), ("found_videos", "published")):
+                if column not in [r["name"] for r in con.execute(f"PRAGMA table_info({table})")]:
+                    con.execute(f"ALTER TABLE {table} ADD COLUMN {column} INTEGER")
             # Rows from before the column, or from an older server that ran again after a rollback.
             con.execute(f"UPDATE state SET seen_at = updated_at WHERE seen_at IS NULL AND {SEEN}")
 
@@ -337,7 +344,7 @@ class App:
 
     def store_listing(self, listing):
         """Upsert a newest-first listing. The feed gives exact dates and descriptions for recent uploads;
-        older ones get a date estimate that keeps the channel's own order."""
+        older ones keep their first rounded date, and are sorted by an estimate that keeps the channel's own order."""
         channel_id = listing["id"]
         try:
             feed = self.rss(channel_id)
@@ -370,7 +377,8 @@ class App:
                     "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(vid) DO UPDATE SET title = excluded.title, "
                     "duration = COALESCE(excluded.duration, duration), views = excluded.views, "
                     "published = excluded.published, sort_key = excluded.sort_key, date_approx = excluded.date_approx",
-                    (e["vid"], channel_id, e["title"], e["duration"], views, published, sort_key, approx))
+                    (e["vid"], channel_id, e["title"], e["duration"], views, published or e["published"], sort_key,
+                     approx))
 
     def refresh_all(self):
         if not self.refresh_lock.acquire(blocking=False):
@@ -409,10 +417,13 @@ class App:
 
     def store_found(self, con, entries):
         con.executemany(
-            "INSERT INTO found_videos (vid, title, channel, channel_id, duration, views, found_at) VALUES (?,?,?,?,?,?,?) "
-            "ON CONFLICT(vid) DO UPDATE SET title = excluded.title, views = COALESCE(excluded.views, views)",
-            [(e["vid"], e["title"], e["channel"], e["channel_id"], e["duration"], e["views"], int(time.time()))
-             for e in entries])
+            # The first date stays: YouTube rounds an age more, the older the video gets.
+            "INSERT INTO found_videos (vid, title, channel, channel_id, duration, views, published, found_at) "
+            "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(vid) DO UPDATE SET title = excluded.title, "
+            "channel = COALESCE(channel, excluded.channel), channel_id = COALESCE(channel_id, excluded.channel_id), "
+            "views = COALESCE(excluded.views, views), published = COALESCE(published, excluded.published)",
+            [(e["vid"], e["title"], e["channel"], e["channel_id"], e["duration"], e["views"], e["published"],
+              int(time.time())) for e in entries])
 
     def refresh_interest(self, interest_id):
         """Search YouTube for the interest and replace its results. Old results survive a failed search."""
@@ -653,23 +664,37 @@ class App:
         con.execute("INSERT OR REPLACE INTO descriptions VALUES (?,?,?,?,?)",
                     (vid, text[:20000], upload_date, views, int(time.time())))
 
+    def store_upload_time(self, con, vid, estimate, exact):
+        """The channel's older estimates move back as far as this one does, or they would now stand above it."""
+        con.execute("UPDATE sub_videos SET sort_key = sort_key - ? "
+                    "WHERE channel_id = ? AND date_approx = 1 AND sort_key < ?",
+                    (max(0, estimate["sort_key"] - exact), estimate["channel_id"], estimate["sort_key"]))
+        con.execute("UPDATE sub_videos SET published = ?, sort_key = ?, date_approx = 0 WHERE vid = ?",
+                    (exact, exact, vid))
+
     def description(self, vid, ahead=False):
-        """Served from state.db. The hourly refresh stores new uploads; the rest come from YouTube on first view."""
+        """Served from state.db. The hourly refresh stores new uploads; the rest come from YouTube on first view.
+        Ahead, YouTube is also asked when only the exact upload time is missing."""
         sql = "SELECT text, upload_date, views FROM descriptions WHERE vid = ?"
         with self.connect() as con:
             row = con.execute(sql, (vid,)).fetchone()
             if not row and not con.execute(KNOWN_TITLE, (vid, vid)).fetchone():
                 raise HttpError(404, "Unknown video")
-        if not row:
+            estimate = ahead and con.execute(
+                "SELECT channel_id, sort_key FROM sub_videos WHERE vid = ? AND date_approx = 1", (vid,)).fetchone()
+        if not row or estimate:
             try:
                 info = self.describe(vid)
             except Exception as e:
                 raise HttpError(502, f"Could not read the description: {e}")
-            views = None if ahead else info.get("view_count")  # fetched ahead, it is outdated by the first view
             with self.connect() as con:
-                self.store_description(con, vid, str(info.get("description") or ""), info.get("upload_date"),
-                                       views if isinstance(views, int) else None)
-                row = con.execute(sql, (vid,)).fetchone()
+                if not row:
+                    views = None if ahead else info.get("view_count")  # fetched ahead, it is outdated by the first view
+                    self.store_description(con, vid, str(info.get("description") or ""), info.get("upload_date"),
+                                           views if isinstance(views, int) else None)
+                    row = con.execute(sql, (vid,)).fetchone()
+                if estimate and info.get("timestamp"):
+                    self.store_upload_time(con, vid, estimate, info["timestamp"])
         return {"text": row["text"], "upload_date": row["upload_date"], "views": row["views"]}
 
     def listing(self, q):

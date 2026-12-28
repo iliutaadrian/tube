@@ -15,6 +15,11 @@ CREATE TABLE state (
 INSERT INTO state (vid, progress, duration, updated_at) VALUES ('startedOne1', 612.5, 1200, 1766700000);
 INSERT INTO state (vid, watched_at, updated_at) VALUES ('markedOne01', 1766700100, 1766700200);
 INSERT INTO state (vid, liked, updated_at) VALUES ('likedOnly01', 1, 1766700300);
+CREATE TABLE found_videos (
+  vid TEXT PRIMARY KEY, title TEXT NOT NULL, channel TEXT, channel_id TEXT, duration REAL, views INTEGER,
+  found_at INTEGER NOT NULL
+);
+INSERT INTO found_videos (vid, title, found_at) VALUES ('startedOne1', 'The Quietest Room', 1766600000);
 """
 
 
@@ -217,13 +222,15 @@ class SeenAt(TubeCase):
             self.app.set_state({"vid": vid, "liked": True, "later": True})
         self.assertEqual((self.list("liked"), self.list("later")), (["savedSecond", "savedFirst1"],) * 2)
 
-    def test_an_old_database_gets_the_column_and_its_values(self):
+    def test_an_old_database_gets_the_new_columns_and_the_values(self):
         folder = os.path.join(self.dir.name, "old")
         os.mkdir(folder)
         with contextlib.closing(sqlite3.connect(os.path.join(folder, "state.db"))) as con:
             con.executescript(OLD_DATABASE)
-        self.assertEqual(self.seen_at(tube.App({"data_dir": folder})),
-                         {"startedOne1": 1766700000, "markedOne01": 1766700200, "likedOnly01": None})
+        app = tube.App({"data_dir": folder})
+        self.assertEqual(self.seen_at(app), {"startedOne1": 1766700000, "markedOne01": 1766700200, "likedOnly01": None})
+        card = app.video("startedOne1")["video"]
+        self.assertEqual((card["place"], card["published"]), (612.5, None))
 
     def test_every_start_fills_the_rows_of_an_older_server_and_leaves_the_others(self):
         seen = self.play("startedOne1", 612)["seen_at"]
