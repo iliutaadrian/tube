@@ -676,8 +676,10 @@ class App:
         if not words:
             return []
         every = " AND ".join(["instr(fold(v.title || ' ' || c.name), ?) > 0"] * len(words))
+        # By the date on the card: an estimated sort_key is only good within its channel.
         return [sub_card(r) for r in con.execute(
-            f"{SUB_SELECT} WHERE {every} ORDER BY v.sort_key DESC LIMIT 24", [" " + word for word in words])]
+            f"{SUB_SELECT} WHERE {every} ORDER BY COALESCE(v.published, v.sort_key) DESC, v.sort_key DESC LIMIT 24",
+            [" " + word for word in words])]
 
     def searches(self):
         with self.connect() as con:

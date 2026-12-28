@@ -1,7 +1,7 @@
 """The search box: your own channels at once, YouTube after a few seconds."""
 import unittest
 
-from tube_case import TubeCase, tube
+from tube_case import DAY, TubeCase, tube
 
 
 class Fold(unittest.TestCase):
@@ -54,6 +54,15 @@ class OwnChannels(TubeCase):
     def test_the_24_newest_of_all_channels(self):
         daily = self.follow("Daily Vlog", *[n / 10 for n in range(25)], titles=[f"Clock {n}" for n in range(25)])
         self.assertEqual(self.found("clock"), daily[:21] + [self.clock] + daily[21:23])
+
+    def test_newest_first_by_the_date_on_the_card(self):
+        vids = self.follow("Sea Stories", 4, 5, 6, 7, titles=["Clock"] * 4)
+        with self.app.connect() as con:
+            # In days ago: the date, and the place in the channel, guessed before there were dates.
+            for vid, date, place in zip(vids, (365, None, 30, 30), (1.1, 2.5, 1.4, 1.3)):
+                con.execute("UPDATE sub_videos SET published = ?, sort_key = ?, date_approx = 1 WHERE vid = ?",
+                            (date and self.now - date * DAY, self.now - place * DAY, vid))
+        self.assertEqual(self.found("clock"), [self.clock, vids[1], vids[3], vids[2], vids[0]])
 
     def test_youtube_is_not_asked(self):
         self.youtube_finds("clockFilm01")
