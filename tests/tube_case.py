@@ -11,6 +11,13 @@ import tube
 DAY = 86400
 
 
+def answer(prepared):
+    """What a fake says. A prepared failure is raised."""
+    if isinstance(prepared, Exception):
+        raise prepared
+    return prepared
+
+
 class TubeCase(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -30,13 +37,11 @@ class TubeCase(unittest.TestCase):
 
     def describe(self, vid):
         self.asked.append(vid)
-        return self.about[vid]
+        return answer(self.about[vid])
 
     def search_youtube(self, query, limit):
         self.searched.append(query)
-        if isinstance(self.results, Exception):
-            raise self.results
-        return self.results
+        return answer(self.results)
 
     def follow(self, name, *ages, titles=None, in_feed=None):
         """Subscribe to a channel with an upload for each age in days, newest first. Returns their ids.

@@ -17,7 +17,7 @@ Config: tube.json next to this file, or the path in TUBE_CONFIG.
   GET    /api/foryou?interest=&offset=     the interests' search results, blended
   GET    /api/search?q=                    your channels plus a live YouTube search
   GET    /api/search?q=&in=channels        only your channels, at once
-  GET    /api/video/<vid>                  one video with related videos
+  GET    /api/video/<vid>                  one video with related videos; asks YouTube about a video in no list
   GET    /api/list?kind=later|liked|history|unfinished
   POST   /api/state {"vid": ..., liked, later, watched, progress, duration, hidden}
   POST   /api/download {"vid": ...}        queue a download into the Plex folder (needs download_dir)
@@ -201,11 +201,12 @@ def ytdlp_download(ytdlp, vid, dest, tmp, height=720):
 
 
 def ytdlp_describe(ytdlp, vid):
-    """The uploader's description plus upload date (YYYYMMDD), exact upload time and views. No download."""
+    """What the video's own page says: the uploader's description, upload_date (YYYYMMDD) and more. No download."""
     # Nothing is played here, so yt-dlp need not unlock the video formats: that is most of its work.
     out = run_ytdlp([*ytdlp, "--skip-download", "--no-playlist", "--no-warnings",
                      "--no-js-runtimes", "--extractor-args", "youtube:skip=hls,dash",
-                     "--print", "%(.{description,upload_date,timestamp,view_count})j",
+                     "--print",
+                     "%(.{title,channel,channel_id,duration,description,upload_date,timestamp,view_count})j",
                      "--", f"https://www.youtube.com/watch?v={vid}"], timeout=120)
     return json.loads(out.splitlines()[-1])
 
@@ -645,24 +646,38 @@ class App:
 
     def video(self, vid):
         with self.connect() as con:
-            sub = con.execute(f"{SUB_SELECT} WHERE v.vid = ?", (vid,)).fetchone()
-            found = con.execute(f"{FOUND_SELECT} WHERE v.vid = ?", (vid,)).fetchone()
-            if not sub and not found:
-                raise HttpError(404, "Unknown video")
-            out = {"video": sub_card(sub) if sub else found_card(found), "more": []}
-            if sub:
-                out["more"] = [sub_card(r) for r in con.execute(
-                    f"{SUB_SELECT} WHERE v.channel_id = ? AND v.vid != ? ORDER BY v.sort_key DESC LIMIT ?",
-                    (sub["channel_id"], vid, SHELF))]
-            out["related"] = self.cards(con, [r["vid"] for r in con.execute(  # same interest
+            known = con.execute(KNOWN_TITLE, (vid, vid)).fetchone()
+        if not known:
+            self.look_up(vid)
+        with self.connect() as con:
+            card, = self.cards(con, [vid])
+            more = con.execute(f"{SUB_SELECT} WHERE v.channel_id = ? AND v.vid != ? ORDER BY v.sort_key DESC LIMIT ?",
+                               (card["channel_id"], vid, SHELF))
+            related = con.execute(  # same interest
                 "SELECT b.vid FROM interest_videos a JOIN interest_videos b ON b.interest_id = a.interest_id "
-                "WHERE a.vid = ? AND b.vid != ? ORDER BY b.rank LIMIT ?", (vid, vid, SHELF))])
-            out["download"] = self.download_status(con, vid)
-        return out
+                "WHERE a.vid = ? AND b.vid != ? ORDER BY b.rank LIMIT ?", (vid, vid, SHELF))
+            return {"video": card, "more": [sub_card(r) for r in more],
+                    "related": self.cards(con, [r["vid"] for r in related]),
+                    "download": self.download_status(con, vid)}
+
+    def look_up(self, vid):
+        """Ask YouTube about a video that was in no list, and keep it like a search result."""
+        if not VID_RE.fullmatch(vid):
+            raise HttpError(404, "Unknown video")
+        try:
+            info = self.describe(vid)
+        except Exception as e:
+            raise HttpError(404, f"Could not open that video: {e}")
+        with self.connect() as con:
+            self.store_found(con, [{"vid": vid, "title": info.get("title") or "", "channel": info.get("channel"),
+                                    "channel_id": info.get("channel_id"), "duration": info.get("duration"),
+                                    "views": info.get("view_count"), "published": info.get("timestamp")}])
+            self.store_description(con, vid, info.get("description"), info.get("upload_date"), info.get("view_count"))
 
     def store_description(self, con, vid, text, upload_date, views):
         con.execute("INSERT OR REPLACE INTO descriptions VALUES (?,?,?,?,?)",
-                    (vid, text[:20000], upload_date, views, int(time.time())))
+                    (vid, str(text or "")[:20000], upload_date, views if isinstance(views, int) else None,
+                     int(time.time())))
 
     def store_upload_time(self, con, vid, estimate, exact):
         """The channel's older estimates move back as far as this one does, or they would now stand above it."""
@@ -690,8 +705,7 @@ class App:
             with self.connect() as con:
                 if not row:
                     views = None if ahead else info.get("view_count")  # fetched ahead, it is outdated by the first view
-                    self.store_description(con, vid, str(info.get("description") or ""), info.get("upload_date"),
-                                           views if isinstance(views, int) else None)
+                    self.store_description(con, vid, info.get("description"), info.get("upload_date"), views)
                     row = con.execute(sql, (vid,)).fetchone()
                 if estimate and info.get("timestamp"):
                     self.store_upload_time(con, vid, estimate, info["timestamp"])
