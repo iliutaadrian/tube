@@ -54,9 +54,8 @@ class NeverSeen(TubeCase):
         self.assertEqual(self.app.description("walkingFilm"), {"text": "", "upload_date": None, "views": None})
 
     def test_a_refusal_says_the_reason_and_is_asked_again(self):
-        self.about["premiere001"] = RuntimeError("[youtube] premiere001: Premieres in 3 hours")
-        self.assertEqual(self.refused("premiere001"),
-                         (404, "Could not open that video: [youtube] premiere001: Premieres in 3 hours"))
+        self.about["premiere001"] = RuntimeError("Premieres in 3 hours")
+        self.assertEqual(self.refused("premiere001"), (404, "Could not open that video: Premieres in 3 hours"))
         self.about["premiere001"] = self.about["walkingFilm"]
         self.assertEqual(self.card("premiere001")["title"], "Un far în furtună")
 

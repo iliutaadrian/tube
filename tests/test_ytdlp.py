@@ -6,8 +6,8 @@ from unittest import mock
 
 from tube_case import tube
 
-BOT_WALL = ("[youtube] walkingFilm: Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies for "
-            "the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  "
+BOT_WALL = ("Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies for the authentication. "
+            "See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  "
             "for how to manually pass cookies. Also see  "
             "https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies  "
             "for tips on effectively exporting YouTube cookies")
@@ -27,9 +27,17 @@ class Run(unittest.TestCase):
         self.assertEqual(tube.run_ytdlp(python("print('first'); print('last')"), timeout=20), "first\nlast")
 
     def test_a_failure_says_the_beginning_of_the_last_reason(self):
-        said = f"WARNING: slow answer\nERROR: Unable to download API page\nERROR: {BOT_WALL}\n"
+        said = f"WARNING: slow answer\nERROR: Unable to download API page\nERROR: [youtube] walkingFilm: {BOT_WALL}\n"
         reason = self.failure(python(f"import sys; print('null'); sys.exit({said!r})"))
         self.assertEqual((reason, len(reason)), (BOT_WALL[:300], 300))
+
+    def test_the_name_of_the_extractor_and_the_id_are_left_out(self):
+        for said, reason in (
+                ("[youtube] walk-ngF_lm: Private video", "Private video"),
+                ("[youtube:tab] @benchnotes: HTTP Error 404: Not Found", "@benchnotes: HTTP Error 404: Not Found"),
+                ("[generic] Unable to download webpage", "Unable to download webpage"),
+                ("unable to write data: [Errno 28] No space left on device",) * 2):
+            self.assertEqual(self.failure(python(f"import sys; sys.exit({'ERROR: ' + said!r})")), reason)
 
     def test_a_failure_without_that_word_is_told_whole(self):
         self.assertEqual(self.failure(python("import sys; sys.exit('yt-dlp: error: no such option: --flat')")),
@@ -51,14 +59,14 @@ class Run(unittest.TestCase):
                 tube.ytdlp_search(["yt-dlp"], "lighthouse", 20)
 
     def test_every_call_says_the_reason(self):
-        ytdlp = python(f"import sys; sys.exit('ERROR: {BOT_WALL[:40]}')")
+        ytdlp = python("import sys; sys.exit('ERROR: [youtube] walkingFilm: Private video')")
         for call in (lambda: tube.ytdlp_list(ytdlp, "https://www.youtube.com/@benchnotes/videos", 30),
                      lambda: tube.ytdlp_search(ytdlp, "lighthouse", 20),
                      lambda: tube.ytdlp_download(ytdlp, "walkingFilm", "/nowhere", "/nowhere/tmp"),
                      lambda: tube.ytdlp_describe(ytdlp, "walkingFilm")):
             with self.assertRaises(RuntimeError) as caught:
                 call()
-            self.assertEqual(str(caught.exception), BOT_WALL[:40].strip())
+            self.assertEqual(str(caught.exception), "Private video")
 
 
 if __name__ == "__main__":
