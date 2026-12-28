@@ -4,7 +4,7 @@
 Stdlib only (http.server + sqlite3). Runs on the always-on homelab.
 Config: tube.json next to this file, or the path in TUBE_CONFIG.
 
-  data/state.db     channels, interests, their videos, and what you liked / saved / watched
+  data/state.db     channels, interests, their videos, and what you liked / saved / watched / searched for
 
   GET    /api/home                         shelves for the home page
   GET    /api/subs?channel=&offset=        newest videos from your channels
@@ -17,6 +17,9 @@ Config: tube.json next to this file, or the path in TUBE_CONFIG.
   GET    /api/foryou?interest=&offset=     the interests' search results, blended
   GET    /api/search?q=                    your channels plus a live YouTube search
   GET    /api/search?q=&in=channels        only your channels, at once
+  GET    /api/searches                     your remembered searches, the 6 newest
+  POST   /api/searches {"q": ...}          remember one
+  DELETE /api/searches?q=                  forget one
   GET    /api/video/<vid>                  one video with related videos; asks YouTube about a video in no list
   GET    /api/list?kind=later|liked|history|unfinished
   POST   /api/state {"vid": ..., liked, later, watched, progress, duration, hidden}
@@ -99,6 +102,9 @@ CREATE TABLE IF NOT EXISTS interest_videos (
   interest_id INTEGER NOT NULL REFERENCES interests(id) ON DELETE CASCADE,
   vid TEXT NOT NULL, rank INTEGER NOT NULL,  -- position in YouTube's own ordering
   PRIMARY KEY (interest_id, vid)
+);
+CREATE TABLE IF NOT EXISTS searches (
+  q TEXT PRIMARY KEY COLLATE NOCASE, used_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS descriptions (
   vid TEXT PRIMARY KEY, text TEXT NOT NULL, upload_date TEXT, views INTEGER, fetched_at INTEGER NOT NULL
@@ -239,6 +245,11 @@ def finished(progress, duration):
 def place(progress, duration):
     """Seconds to go on from, 0 when the video was hardly started or stopped at its end. Also an SQLite function."""
     return progress if progress > STARTED and not finished(progress, duration) else 0
+
+
+def clean(text):
+    """What the user typed: single spaces, 100 characters at most. Empty for anything but text."""
+    return " ".join(text.split())[:100].rstrip() if isinstance(text, str) else ""
 
 
 def fold(text):
@@ -456,7 +467,7 @@ class App:
             self.refresh_interest(interest_id)
 
     def add_interest(self, name):
-        name = " ".join(name.split()) if isinstance(name, str) else ""
+        name = clean(name)
         if not 2 <= len(name) <= 60:
             raise HttpError(400, "Name the interest in 2 to 60 characters")
         with self.connect() as con:
@@ -624,7 +635,7 @@ class App:
 
     def search(self, q):
         """Your channels, and a live YouTube search unless in=channels. The results are kept so they can be played."""
-        text = " ".join((q.get("q") or "").split())[:100]
+        text = clean(q.get("q"))
         entries, error = [], None
         if text and q.get("in") != "channels":
             try:
@@ -644,6 +655,11 @@ class App:
         every = " AND ".join(["instr(fold(v.title || ' ' || c.name), ?) > 0"] * len(words))
         return [sub_card(r) for r in con.execute(
             f"{SUB_SELECT} WHERE {every} ORDER BY v.sort_key DESC LIMIT 24", [" " + word for word in words])]
+
+    def searches(self):
+        with self.connect() as con:
+            return {"searches": [r["q"] for r in con.execute(
+                "SELECT q FROM searches ORDER BY used_at DESC LIMIT 6")]}
 
     def video(self, vid):
         with self.connect() as con:
@@ -764,6 +780,17 @@ class App:
             con.execute(f"UPDATE state SET {sets} WHERE vid = ?", (*new.values(), vid))
             return {"vid": vid, **flags(con.execute(sql, (vid,)).fetchone())}
 
+    def set_search(self, text, remembered):
+        """Remember the words, in the newest spelling, or forget them."""
+        words = clean(text)
+        if not words:
+            raise HttpError(400, "q required")
+        with self.connect() as con:
+            con.execute("DELETE FROM searches WHERE q = ?", (words,))
+            if remembered:
+                con.execute("INSERT INTO searches (q, used_at) VALUES (?,?)", (words, int(time.time())))
+        return self.searches()
+
     def unsubscribe(self, channel_id):
         """The channel's videos go with it, except the ones you played or marked: they stay like search results."""
         with self.connect() as con:
@@ -806,6 +833,12 @@ class App:
                 return 200, self.for_you(q)
             if route == ("GET", "search", 1):
                 return 200, self.search(q)
+            if route == ("GET", "searches", 1):
+                return 200, self.searches()
+            if route == ("POST", "searches", 1):
+                return 200, self.set_search(body.get("q"), remembered=True)
+            if route == ("DELETE", "searches", 1):
+                return 200, self.set_search(q.get("q"), remembered=False)
             if route == ("GET", "video", 2):
                 return 200, self.video(parts[1])
             if route == ("GET", "list", 1):
