@@ -32,6 +32,9 @@ class TubeCase(unittest.TestCase):
     def play(self, vid, progress, duration=1200):
         return self.app.set_state({"vid": vid, "progress": progress, "duration": duration})
 
+    def list(self, kind):
+        return [v["vid"] for v in self.app.listing({"kind": kind})["videos"]]
+
     def card(self, vid):
         return self.app.video(vid)["video"]
 

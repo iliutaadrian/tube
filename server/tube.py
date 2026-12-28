@@ -79,7 +79,8 @@ CREATE INDEX IF NOT EXISTS sub_videos_channel ON sub_videos(channel_id, sort_key
 CREATE TABLE IF NOT EXISTS state (
   vid TEXT PRIMARY KEY, liked INTEGER NOT NULL DEFAULT 0, later INTEGER NOT NULL DEFAULT 0,
   hidden INTEGER NOT NULL DEFAULT 0, watched_at INTEGER, progress REAL NOT NULL DEFAULT 0,
-  duration REAL, updated_at INTEGER NOT NULL
+  duration REAL, updated_at INTEGER NOT NULL,
+  seen_at INTEGER                 -- when it last played or was marked as watched
 );
 CREATE TABLE IF NOT EXISTS interests (
   id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, added_at INTEGER NOT NULL,
@@ -104,13 +105,15 @@ CREATE TABLE IF NOT EXISTS downloads (
 """
 
 # What flags() reads.
-STATE_COLUMNS = "s.liked, s.later, s.hidden, s.watched_at, s.progress, s.duration AS seen_duration"
+STATE_COLUMNS = "s.liked, s.later, s.hidden, s.watched_at, s.progress, s.duration AS seen_duration, s.seen_at"
 FOUND_SELECT = f"""SELECT v.vid, v.title, v.channel, v.channel_id, v.duration, v.views, {STATE_COLUMNS}
   FROM found_videos v LEFT JOIN state s ON s.vid = v.vid"""
 SUB_SELECT = f"""SELECT v.vid, v.title, c.name AS channel, v.channel_id, v.duration, v.views, v.published,
   v.date_approx, {STATE_COLUMNS}
   FROM sub_videos v JOIN channels c ON c.id = v.channel_id LEFT JOIN state s ON s.vid = v.vid"""
-UNFINISHED = "place(progress, duration) > 0 AND watched_at IS NULL AND hidden = 0"  # for the state table alone
+# Conditions on the state table alone.
+SEEN = "(watched_at IS NOT NULL OR progress > 0)"
+UNFINISHED = "place(progress, duration) > 0 AND watched_at IS NULL AND hidden = 0"
 KNOWN_TITLE = "SELECT title FROM sub_videos WHERE vid = ? UNION ALL SELECT title FROM found_videos WHERE vid = ?"
 
 
@@ -229,7 +232,8 @@ def flags(row):
     progress, duration = row["progress"] or 0, row["seen_duration"]
     return {"liked": bool(row["liked"]), "later": bool(row["later"]), "hidden": bool(row["hidden"]),
             "watched": row["watched_at"] is not None or finished(progress, duration),
-            "place": place(progress, duration), "progress": progress, "seen_duration": duration}
+            "place": place(progress, duration), "progress": progress, "seen_duration": duration,
+            "seen_at": row["seen_at"]}
 
 
 def found_card(row):
@@ -262,6 +266,10 @@ class App:
         self.search_youtube = search or (lambda query, limit: ytdlp_search(ytdlp, query, limit))
         with self.connect() as con:
             con.executescript(STATE_SCHEMA)
+            if "seen_at" not in [r["name"] for r in con.execute("PRAGMA table_info(state)")]:
+                con.execute("ALTER TABLE state ADD COLUMN seen_at INTEGER")
+            # Rows from before the column, or from an older server that ran again after a rollback.
+            con.execute(f"UPDATE state SET seen_at = updated_at WHERE seen_at IS NULL AND {SEEN}")
 
     @contextlib.contextmanager
     def connect(self):
@@ -555,7 +563,7 @@ class App:
 
         with self.connect() as con:
             add("continue", "Continue watching", self.cards(con, [r["vid"] for r in con.execute(
-                f"SELECT vid FROM state WHERE {UNFINISHED} ORDER BY updated_at DESC LIMIT 6")]))
+                f"SELECT vid FROM state WHERE {UNFINISHED} ORDER BY seen_at DESC LIMIT 6")]))
             add("subs", "New from your channels", [sub_card(r) for r in con.execute(
                 f"{SUB_SELECT} WHERE v.date_approx = 0 AND s.watched_at IS NULL AND COALESCE(s.hidden, 0) = 0 "
                 "ORDER BY v.sort_key DESC LIMIT ?", (SHELF,))], "#/subs")
@@ -640,13 +648,13 @@ class App:
 
     def listing(self, q):
         kind, offset = q.get("kind"), int_arg(q, "offset")
-        where = {"later": "later = 1", "liked": "liked = 1",
-                 "history": "(watched_at IS NOT NULL OR progress > 0)"}.get(kind)
+        where, order = {"later": ("later = 1", "updated_at"), "liked": ("liked = 1", "updated_at"),
+                        "history": (SEEN, "seen_at")}.get(kind, (None, None))
         if not where:
             raise HttpError(400, "kind must be later, liked or history")
         with self.connect() as con:
             vids = [r["vid"] for r in con.execute(
-                f"SELECT vid FROM state WHERE {where} ORDER BY updated_at DESC LIMIT ? OFFSET ?", (PAGE + 1, offset))]
+                f"SELECT vid FROM state WHERE {where} ORDER BY {order} DESC LIMIT ? OFFSET ?", (PAGE + 1, offset))]
             return page(self.cards(con, vids[:PAGE]), offset, more=len(vids) > PAGE)
 
     # ---- writes ----
@@ -670,6 +678,9 @@ class App:
             args.append(now if body["watched"] else None)
             if not body["watched"] and "progress" not in body:
                 sets.append("progress = 0")
+        if "progress" in body or body.get("watched"):
+            sets.append("seen_at = ?")
+            args.append(now)
         with self.connect() as con:
             con.execute("INSERT OR IGNORE INTO state (vid, updated_at) VALUES (?, ?)", (vid, now))
             con.execute(f"UPDATE state SET {', '.join(sets)} WHERE vid = ?", args + [vid])
