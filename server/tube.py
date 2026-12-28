@@ -367,6 +367,8 @@ class App:
         with self.connect() as con:
             if not con.execute("SELECT 1 FROM channels WHERE id = ?", (channel_id,)).fetchone():
                 return
+            for vid, (published, _, _) in feed.items():  # before the rows are read, it moves them
+                self.store_upload_time(con, vid, published)
             existing = {r["vid"]: r for r in con.execute(
                 "SELECT vid, sort_key, date_approx, published, views FROM sub_videos WHERE channel_id = ?",
                 (channel_id,))}
@@ -392,6 +394,20 @@ class App:
                     "published = excluded.published, sort_key = excluded.sort_key, date_approx = excluded.date_approx",
                     (e["vid"], channel_id, e["title"], e["duration"], views, published or e["published"], sort_key,
                      approx))
+
+    def store_upload_time(self, con, vid, exact):
+        """An estimated upload time becomes exact. The channel's older estimates move back as far as this one does,
+        or they would now stand above it."""
+        old = con.execute("SELECT channel_id, sort_key FROM sub_videos WHERE vid = ? AND date_approx = 1",
+                          (vid,)).fetchone()
+        if not old:
+            return
+        if exact < old["sort_key"]:
+            con.execute("UPDATE sub_videos SET sort_key = sort_key - ? "
+                        "WHERE channel_id = ? AND date_approx = 1 AND sort_key < ?",
+                        (old["sort_key"] - exact, old["channel_id"], old["sort_key"]))
+        con.execute("UPDATE sub_videos SET published = ?, sort_key = ?, date_approx = 0 WHERE vid = ?",
+                    (exact, exact, vid))
 
     def refresh_all(self):
         if not self.refresh_lock.acquire(blocking=False):
@@ -699,14 +715,6 @@ class App:
                     (vid, str(text or "")[:20000], upload_date, views if isinstance(views, int) else None,
                      int(time.time())))
 
-    def store_upload_time(self, con, vid, estimate, exact):
-        """The channel's older estimates move back as far as this one does, or they would now stand above it."""
-        con.execute("UPDATE sub_videos SET sort_key = sort_key - ? "
-                    "WHERE channel_id = ? AND date_approx = 1 AND sort_key < ?",
-                    (max(0, estimate["sort_key"] - exact), estimate["channel_id"], estimate["sort_key"]))
-        con.execute("UPDATE sub_videos SET published = ?, sort_key = ?, date_approx = 0 WHERE vid = ?",
-                    (exact, exact, vid))
-
     def description(self, vid, ahead=False):
         """Served from state.db. The hourly refresh stores new uploads; the rest come from YouTube on first view.
         Ahead, YouTube is also asked when only the exact upload time is missing."""
@@ -716,7 +724,7 @@ class App:
             if not row and not con.execute(KNOWN_TITLE, (vid, vid)).fetchone():
                 raise HttpError(404, "Unknown video")
             estimate = ahead and con.execute(
-                "SELECT channel_id, sort_key FROM sub_videos WHERE vid = ? AND date_approx = 1", (vid,)).fetchone()
+                "SELECT 1 FROM sub_videos WHERE vid = ? AND date_approx = 1", (vid,)).fetchone()
         if not row or estimate:
             try:
                 info = self.describe(vid)
@@ -727,8 +735,8 @@ class App:
                     views = None if ahead else info.get("view_count")  # fetched ahead, it is outdated by the first view
                     self.store_description(con, vid, info.get("description"), info.get("upload_date"), views)
                     row = con.execute(sql, (vid,)).fetchone()
-                if estimate and info.get("timestamp"):
-                    self.store_upload_time(con, vid, estimate, info["timestamp"])
+                if ahead and info.get("timestamp"):
+                    self.store_upload_time(con, vid, info["timestamp"])
         return {"text": row["text"], "upload_date": row["upload_date"], "views": row["views"]}
 
     def listing(self, q):

@@ -134,6 +134,15 @@ class ChannelVideos(TubeCase):
         self.assertEqual(self.dates()["freshUpload"], (self.now - 5400, self.now - 5400, 0))
         self.assertEqual((self.shelf("subs")[0], self.asked), ("freshUpload", ["freshUpload"]))
 
+    def test_yt_dlp_does_not_replace_the_time_of_the_feed(self):
+        self.follow("Bench Notes", 3.2)
+        self.upload("freshUpload")
+        self.feed = {"freshUpload": (self.now - 5400, 900, "")}  # no text, so yt-dlp is asked for it
+        self.says("freshUpload", timestamp=self.now - 9000)
+        self.refresh()
+        self.assertEqual((self.asked, self.dates()["freshUpload"]),
+                         (["freshUpload"], (self.now - 5400, self.now - 5400, 0)))
+
     def test_the_exact_time_is_asked_for_when_the_description_is_there(self):
         self.follow("Bench Notes", 3.2)
         self.upload("freshUpload")
@@ -159,6 +168,30 @@ class ChannelVideos(TubeCase):
         self.refresh()
         self.assertEqual(self.dates()[vids[2]], (self.now - 49 * DAY, self.now - 49 * DAY, 0))
         self.assertEqual(self.page(channel=self.listed["id"]), vids)
+
+    def test_a_channel_added_while_its_feed_is_down_keeps_its_order_when_the_feed_returns(self):
+        weekly = range(7, 7 * 41, 7)
+        vids = self.follow("Bench Notes", *weekly, in_feed=0)
+        self.listed["entries"] = self.listed["entries"][:tube.REFRESH_WINDOW]
+        self.feed_has(vids[:15], weekly)
+        self.refresh()
+        self.assertEqual(self.page(channel=self.listed["id"]), vids)
+        self.assertEqual(self.page(), vids[:15])
+        self.assertEqual(self.dates()[vids[14]], (self.now - 105 * DAY, self.now - 105 * DAY, 0))
+        self.assertEqual(self.asked, [])
+
+    def test_the_same_when_yt_dlp_told_the_newest_times_before_the_feed_returned(self):
+        weekly = range(7, 7 * 41, 7)
+        vids = self.follow("Bench Notes", *weekly, in_feed=0)
+        self.listed["entries"] = self.listed["entries"][:tube.REFRESH_WINDOW]
+        for vid, age in zip(vids[:3], weekly):
+            self.says(vid, timestamp=self.now - age * DAY)
+        self.refresh()
+        self.assertEqual((self.page(channel=self.listed["id"]), self.page()), (vids, vids[:3]))
+        self.feed_has(vids[:15], weekly)
+        self.refresh()
+        self.assertEqual((self.page(channel=self.listed["id"]), self.page()), (vids, vids[:15]))
+        self.assertEqual(self.asked, vids[:3])
 
     def test_an_exact_time_moves_nothing_but_older_estimates_of_its_channel(self):
         self.follow("Sea Stories", *range(1, 21), in_feed=0)

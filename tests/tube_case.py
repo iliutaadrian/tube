@@ -52,9 +52,13 @@ class TubeCase(unittest.TestCase):
         self.listed = {"id": f"UC{key:-<22}", "name": name, "entries": [
             {"vid": vid, "title": title, "duration": 754, "published": int(self.now - age * DAY) // DAY * DAY}
             for vid, title, age in zip(vids, titles, ages)]}
-        self.feed = {vid: (int(self.now - age * DAY), 900, "Plans") for vid, age in zip(vids[:in_feed], ages)}
+        self.feed_has(vids[:in_feed], ages)
         self.app.subscribe(self.listed["id"])
         return vids
+
+    def feed_has(self, vids, ages):
+        """The channel's feed gives the exact time of these uploads."""
+        self.feed = {vid: (int(self.now - age * DAY), 900, "Plans") for vid, age in zip(vids, ages)}
 
     def youtube_finds(self, *vids):
         self.results = [{"vid": vid, "title": "Lighthouse, part " + vid, "channel": "Sea Stories",
