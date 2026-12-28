@@ -75,6 +75,7 @@ class Place(StateCase):
         self.stored_by_the_old_server("oldFinished", 1100, 1200)
         self.stored_by_the_old_server("oldStarted1", 900, 1200)
         self.stored_by_the_old_server("lookedInto1", 30, 1200)
+        self.start()
         self.assertEqual(self.shelf("continue"), ["oldStarted1"])
 
 

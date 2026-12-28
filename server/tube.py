@@ -17,7 +17,7 @@ Config: tube.json next to this file, or the path in TUBE_CONFIG.
   GET    /api/foryou?interest=&offset=     the interests' search results, blended
   GET    /api/search?q=                    your channels plus a live YouTube search
   GET    /api/video/<vid>                  one video with related videos
-  GET    /api/list?kind=later|liked|history
+  GET    /api/list?kind=later|liked|history|unfinished
   POST   /api/state {"vid": ..., liked, later, watched, progress, duration, hidden}
   POST   /api/download {"vid": ...}        queue a download into the Plex folder (needs download_dir)
   GET    /api/download/<vid>               its status: queued, running, done or failed
@@ -49,10 +49,11 @@ MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=ut
         ".css": "text/css; charset=utf-8", ".json": "application/manifest+json",
         ".png": "image/png", ".svg": "image/svg+xml"}
 PAGE = 48
-SHELF = 12
+SHELF = 4
 REFRESH_WINDOW = 30  # newest videos listed per channel on a routine refresh
 DESCRIBE_AHEAD = 3  # newest videos per channel that yt-dlp describes when the feed did not
 DAY = 86400
+HOME_AGE = 14 * DAY  # Home shows only what was uploaded or played since
 STARTED = 30  # seconds played before a video counts as opened
 VID_RE = re.compile(r"[\w-]{11}")
 INTEREST_RESULTS = 30  # search results kept per interest
@@ -114,6 +115,8 @@ SUB_SELECT = f"""SELECT v.vid, v.title, c.name AS channel, v.channel_id, v.durat
 # Conditions on the state table alone.
 SEEN = "(watched_at IS NOT NULL OR progress > 0)"
 UNFINISHED = "place(progress, duration) > 0 AND watched_at IS NULL AND hidden = 0"
+# Never opened and not taken off Home, in a query where s is the video's state row or nothing.
+UNOPENED = f"s.watched_at IS NULL AND COALESCE(s.progress, 0) <= {STARTED} AND COALESCE(s.hidden, 0) = 0"
 KNOWN_TITLE = "SELECT title FROM sub_videos WHERE vid = ? UNION ALL SELECT title FROM found_videos WHERE vid = ?"
 
 
@@ -454,13 +457,13 @@ class App:
                 "ORDER BY i.name COLLATE NOCASE")]}
 
     def for_you_vids(self, con, interest=None):
-        """Unwatched results of every interest, taken in turns: each interest's 1st, then each one's 2nd..."""
+        """Unopened results of every interest, taken in turns: each interest's 1st, then each one's 2nd..."""
         where, args = "", []
         if interest:
             where, args = " AND iv.interest_id = ?", [interest]
         return list(dict.fromkeys(r["vid"] for r in con.execute(
             "SELECT iv.vid FROM interest_videos iv LEFT JOIN state s ON s.vid = iv.vid "
-            f"WHERE s.watched_at IS NULL AND COALESCE(s.hidden, 0) = 0{where} ORDER BY iv.rank, iv.interest_id", args)))
+            f"WHERE {UNOPENED}{where} ORDER BY iv.rank, iv.interest_id", args)))
 
     def for_you(self, q):
         offset = int_arg(q, "offset")
@@ -555,21 +558,26 @@ class App:
         return [found[v] for v in vids if v in found]
 
     def home(self):
-        shelves = []
+        shelves, since = [], time.time() - HOME_AGE
 
-        def add(key, title, videos, link=None):
+        def add(key, title, videos, link):
             if videos:
                 shelves.append({"id": key, "title": title, "link": link, "videos": videos})
 
         with self.connect() as con:
-            add("continue", "Continue watching", self.cards(con, [r["vid"] for r in con.execute(
-                f"SELECT vid FROM state WHERE {UNFINISHED} ORDER BY seen_at DESC LIMIT 6")]))
-            add("subs", "New from your channels", [sub_card(r) for r in con.execute(
-                f"{SUB_SELECT} WHERE v.date_approx = 0 AND s.watched_at IS NULL AND COALESCE(s.hidden, 0) = 0 "
-                "ORDER BY v.sort_key DESC LIMIT ?", (SHELF,))], "#/subs")
-            add("foryou", "For you", self.cards(con, self.for_you_vids(con)[:2 * SHELF]), "#/foryou")
-            add("later", "Watch later", self.cards(con, [r["vid"] for r in con.execute(
-                "SELECT vid FROM state WHERE later = 1 ORDER BY updated_at DESC LIMIT ?", (SHELF,))]), "#/later")
+            started = self.cards(con, [r["vid"] for r in con.execute(
+                f"SELECT vid FROM state WHERE {UNFINISHED} AND seen_at > ? ORDER BY seen_at DESC", (since,))])[:SHELF]
+            add("continue", "Continue watching", started, "#/history/unfinished")
+            add("subs", "New from your channels", self.cards(con, [r["vid"] for r in con.execute(
+                "SELECT vid FROM (SELECT v.vid, v.sort_key, "
+                "ROW_NUMBER() OVER (PARTITION BY v.channel_id ORDER BY v.sort_key DESC) AS nth "
+                "FROM sub_videos v LEFT JOIN state s ON s.vid = v.vid "
+                f"WHERE v.date_approx = 0 AND v.sort_key > ? AND {UNOPENED}) "
+                "WHERE nth <= 2 ORDER BY sort_key DESC LIMIT ?", (since, 2 * SHELF))]), "#/subs")
+            saved = self.cards(con, [r["vid"] for r in con.execute(
+                "SELECT vid FROM state WHERE later = 1 ORDER BY updated_at DESC")])
+            add("later", "Watch later", [card for card in saved if card not in started][:SHELF], "#/later")
+            add("foryou", "For you", self.cards(con, self.for_you_vids(con)[:SHELF]), "#/foryou")
         return {"shelves": shelves}
 
     def subs(self, q):
@@ -649,9 +657,9 @@ class App:
     def listing(self, q):
         kind, offset = q.get("kind"), int_arg(q, "offset")
         where, order = {"later": ("later = 1", "updated_at"), "liked": ("liked = 1", "updated_at"),
-                        "history": (SEEN, "seen_at")}.get(kind, (None, None))
+                        "history": (SEEN, "seen_at"), "unfinished": (UNFINISHED, "seen_at")}.get(kind, (None, None))
         if not where:
-            raise HttpError(400, "kind must be later, liked or history")
+            raise HttpError(400, "kind must be later, liked, history or unfinished")
         with self.connect() as con:
             vids = [r["vid"] for r in con.execute(
                 f"SELECT vid FROM state WHERE {where} ORDER BY {order} DESC LIMIT ? OFFSET ?", (PAGE + 1, offset))]
