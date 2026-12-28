@@ -34,6 +34,7 @@ class Run(unittest.TestCase):
     def test_the_name_of_the_extractor_and_the_id_are_left_out(self):
         for said, reason in (
                 ("[youtube] walk-ngF_lm: Private video", "Private video"),
+                ("[youtube:tab] UCbenchNotesbenchNotesAA: Unable to download API page", "Unable to download API page"),
                 ("[youtube:tab] @benchnotes: HTTP Error 404: Not Found", "@benchnotes: HTTP Error 404: Not Found"),
                 ("[generic] Unable to download webpage", "Unable to download webpage"),
                 ("unable to write data: [Errno 28] No space left on device",) * 2):

@@ -62,6 +62,7 @@ DAY = 86400
 HOME_AGE = 14 * DAY  # Home shows only what was uploaded or played since
 STARTED = 30  # seconds played before a video counts as opened
 VID_RE = re.compile(r"[\w-]{11}")
+CHANNEL_RE = re.compile(r"UC[\w-]{22}")
 INTEREST_RESULTS = 30  # search results kept per interest
 SEARCH_RESULTS = 20
 MIN_SECONDS = 90        # shorter results are Shorts or teasers
@@ -139,12 +140,12 @@ class HttpError(Exception):
 def channel_url(text):
     """Normalise what the user typed into a channel's /videos tab URL (regular uploads, no Shorts)."""
     text = (text or "").strip()
-    if re.fullmatch(r"UC[\w-]{22}", text):
+    if CHANNEL_RE.fullmatch(text):
         return f"https://www.youtube.com/channel/{text}/videos"
     if re.fullmatch(r"@[\w.-]{1,60}", text):
         return f"https://www.youtube.com/{text}/videos"
-    m = re.fullmatch(r"https?://(?:www\.|m\.)?youtube\.com/"
-                     r"(channel/UC[\w-]{22}|@[\w.%-]{1,90}|c/[\w.%-]{1,90}|user/[\w.%-]{1,90})(?:[/?#].*)?", text)
+    m = re.fullmatch(rf"https?://(?:www\.|m\.)?youtube\.com/(channel/{CHANNEL_RE.pattern}"
+                     r"|@[\w.%-]{1,90}|c/[\w.%-]{1,90}|user/[\w.%-]{1,90})(?:[/?#].*)?", text)
     if m:
         return f"https://www.youtube.com/{m.group(1)}/videos"
     raise HttpError(400, "Give a YouTube channel URL, an @handle or a UC... channel id")
@@ -163,7 +164,8 @@ def run_ytdlp(cmd, timeout):
     text = out.stdout.strip()
     if out.returncode != 0 or not text:
         reason = out.stderr.rpartition("ERROR:")[2].strip()
-        reason = re.sub(rf"^\[[^\]]+\] ({VID_RE.pattern}: )?", "", reason)  # "[youtube] dQw4w9WgXcQ: Private video"
+        # "[youtube] dQw4w9WgXcQ: Private video", or with the id of a channel instead of a video
+        reason = re.sub(rf"^\[[^\]]+\] (({VID_RE.pattern}|{CHANNEL_RE.pattern}): )?", "", reason)
         raise RuntimeError(reason[:300] or "yt-dlp failed")
     return text
 
