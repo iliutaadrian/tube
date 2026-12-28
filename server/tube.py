@@ -4,20 +4,24 @@
 Stdlib only (http.server + sqlite3). Runs on the always-on homelab.
 Config: tube.json next to this file, or the path in TUBE_CONFIG.
 
-  data/state.db     channels, interests, their videos, and what you liked / saved / watched
+  data/state.db     channels, interests, their videos, and what you liked / saved / watched / searched for
 
   GET    /api/home                         shelves for the home page
   GET    /api/subs?channel=&offset=        newest videos from your channels
   GET    /api/channels                     your subscriptions
   POST   /api/channels {"url": ...}        subscribe (channel URL, @handle or UC... id)
-  DELETE /api/channels/<id>                unsubscribe
+  DELETE /api/channels/<id>                unsubscribe; what you played or marked stays in your lists
   GET    /api/interests                    your interests
   POST   /api/interests {"name": ...}      add an interest and search YouTube for it
   DELETE /api/interests/<id>               remove an interest
   GET    /api/foryou?interest=&offset=     the interests' search results, blended
   GET    /api/search?q=                    your channels plus a live YouTube search
-  GET    /api/video/<vid>                  one video with related videos
-  GET    /api/list?kind=later|liked|history
+  GET    /api/search?q=&in=channels        only your channels, at once
+  GET    /api/searches                     your remembered searches, the 6 newest
+  POST   /api/searches {"q": ...}          remember one
+  DELETE /api/searches?q=                  forget one
+  GET    /api/video/<vid>                  one video with related videos; asks YouTube about a video in no list
+  GET    /api/list?kind=later|liked|history|unfinished
   POST   /api/state {"vid": ..., liked, later, watched, progress, duration, hidden}
   POST   /api/download {"vid": ...}        queue a download into the Plex folder (needs download_dir)
   GET    /api/download/<vid>               its status: queued, running, done or failed
@@ -37,6 +41,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -49,11 +54,15 @@ MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=ut
         ".css": "text/css; charset=utf-8", ".json": "application/manifest+json",
         ".png": "image/png", ".svg": "image/svg+xml"}
 PAGE = 48
-SHELF = 12
+SHELF = 4
+MORE = 6  # videos in each list of the video page
 REFRESH_WINDOW = 30  # newest videos listed per channel on a routine refresh
 DESCRIBE_AHEAD = 3  # newest videos per channel that yt-dlp describes when the feed did not
 DAY = 86400
+HOME_AGE = 14 * DAY  # Home shows only what was uploaded or played since
+STARTED = 30  # seconds played before a video counts as opened
 VID_RE = re.compile(r"[\w-]{11}")
+CHANNEL_RE = re.compile(r"UC[\w-]{22}")
 INTEREST_RESULTS = 30  # search results kept per interest
 SEARCH_RESULTS = 20
 MIN_SECONDS = 90        # shorter results are Shorts or teasers
@@ -69,7 +78,7 @@ CREATE TABLE IF NOT EXISTS sub_videos (
   vid TEXT PRIMARY KEY,
   channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
   title TEXT NOT NULL, duration REAL, views INTEGER,
-  published INTEGER,              -- exact upload time when the channel feed gave one
+  published INTEGER,              -- upload time, or YouTube's rounded age as a time when date_approx is 1
   sort_key REAL NOT NULL,         -- upload time, or an order-preserving estimate
   date_approx INTEGER NOT NULL    -- 1 when sort_key is an estimate
 );
@@ -78,7 +87,8 @@ CREATE INDEX IF NOT EXISTS sub_videos_channel ON sub_videos(channel_id, sort_key
 CREATE TABLE IF NOT EXISTS state (
   vid TEXT PRIMARY KEY, liked INTEGER NOT NULL DEFAULT 0, later INTEGER NOT NULL DEFAULT 0,
   hidden INTEGER NOT NULL DEFAULT 0, watched_at INTEGER, progress REAL NOT NULL DEFAULT 0,
-  duration REAL, updated_at INTEGER NOT NULL
+  duration REAL, updated_at INTEGER NOT NULL,
+  seen_at INTEGER                 -- when it last played or was marked as watched
 );
 CREATE TABLE IF NOT EXISTS interests (
   id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, added_at INTEGER NOT NULL,
@@ -86,12 +96,16 @@ CREATE TABLE IF NOT EXISTS interests (
 );
 CREATE TABLE IF NOT EXISTS found_videos (  -- videos YouTube search returned, for an interest or the search box
   vid TEXT PRIMARY KEY, title TEXT NOT NULL, channel TEXT, channel_id TEXT, duration REAL, views INTEGER,
-  found_at INTEGER NOT NULL
+  found_at INTEGER NOT NULL,
+  published INTEGER               -- upload time, mostly YouTube's rounded age as a time
 );
 CREATE TABLE IF NOT EXISTS interest_videos (
   interest_id INTEGER NOT NULL REFERENCES interests(id) ON DELETE CASCADE,
   vid TEXT NOT NULL, rank INTEGER NOT NULL,  -- position in YouTube's own ordering
   PRIMARY KEY (interest_id, vid)
+);
+CREATE TABLE IF NOT EXISTS searches (
+  q TEXT PRIMARY KEY COLLATE NOCASE, used_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS descriptions (
   vid TEXT PRIMARY KEY, text TEXT NOT NULL, upload_date TEXT, views INTEGER, fetched_at INTEGER NOT NULL
@@ -102,12 +116,18 @@ CREATE TABLE IF NOT EXISTS downloads (
 );
 """
 
-FOUND_SELECT = """SELECT v.vid, v.title, v.channel, v.channel_id, v.duration, v.views,
-  s.liked, s.later, s.watched_at, s.progress, s.duration AS seen_duration
+# What flags() reads.
+STATE_COLUMNS = "s.liked, s.later, s.hidden, s.watched_at, s.progress, s.duration AS seen_duration, s.seen_at"
+FOUND_SELECT = f"""SELECT v.vid, v.title, v.channel, v.channel_id, v.duration, v.views, v.published, {STATE_COLUMNS}
   FROM found_videos v LEFT JOIN state s ON s.vid = v.vid"""
-SUB_SELECT = """SELECT v.vid, v.title, c.name AS channel, v.channel_id, v.duration, v.views, v.published,
-  v.date_approx, s.liked, s.later, s.watched_at, s.progress, s.duration AS seen_duration
+SUB_SELECT = f"""SELECT v.vid, v.title, c.name AS channel, v.channel_id, v.duration, v.views, v.published,
+  {STATE_COLUMNS}
   FROM sub_videos v JOIN channels c ON c.id = v.channel_id LEFT JOIN state s ON s.vid = v.vid"""
+# Conditions on the state table alone.
+SEEN = "(watched_at IS NOT NULL OR progress > 0)"
+UNFINISHED = "place(progress, duration) > 0 AND watched_at IS NULL AND hidden = 0"
+# Never opened and not taken off Home, in a query where s is the video's state row or nothing.
+UNOPENED = f"s.watched_at IS NULL AND COALESCE(s.progress, 0) <= {STARTED} AND COALESCE(s.hidden, 0) = 0"
 KNOWN_TITLE = "SELECT title FROM sub_videos WHERE vid = ? UNION ALL SELECT title FROM found_videos WHERE vid = ?"
 
 
@@ -120,39 +140,53 @@ class HttpError(Exception):
 def channel_url(text):
     """Normalise what the user typed into a channel's /videos tab URL (regular uploads, no Shorts)."""
     text = (text or "").strip()
-    if re.fullmatch(r"UC[\w-]{22}", text):
+    if CHANNEL_RE.fullmatch(text):
         return f"https://www.youtube.com/channel/{text}/videos"
     if re.fullmatch(r"@[\w.-]{1,60}", text):
         return f"https://www.youtube.com/{text}/videos"
-    m = re.fullmatch(r"https?://(?:www\.|m\.)?youtube\.com/"
-                     r"(channel/UC[\w-]{22}|@[\w.%-]{1,90}|c/[\w.%-]{1,90}|user/[\w.%-]{1,90})(?:[/?#].*)?", text)
+    m = re.fullmatch(rf"https?://(?:www\.|m\.)?youtube\.com/(channel/{CHANNEL_RE.pattern}"
+                     r"|@[\w.%-]{1,90}|c/[\w.%-]{1,90}|user/[\w.%-]{1,90})(?:[/?#].*)?", text)
     if m:
         return f"https://www.youtube.com/{m.group(1)}/videos"
     raise HttpError(400, "Give a YouTube channel URL, an @handle or a UC... channel id")
 
 
+# Many videos in one request. YouTube tells their age rounded ("3 weeks ago"), yt-dlp turns that into a timestamp.
+FLAT_LIST = ["--flat-playlist", "--no-warnings", "-J", "--extractor-args", "youtubetab:approximate_date"]
+
+
+def run_ytdlp(cmd, timeout):
+    """The output of a yt-dlp command. A failure is raised with YouTube's own reason, short enough to show."""
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"YouTube did not answer in {timeout} seconds") from None
+    text = out.stdout.strip()
+    if out.returncode != 0 or not text:
+        reason = out.stderr.rpartition("ERROR:")[2].strip()
+        # "[youtube] dQw4w9WgXcQ: Private video", or with the id of a channel instead of a video
+        reason = re.sub(rf"^\[[^\]]+\] (({VID_RE.pattern}|{CHANNEL_RE.pattern}): )?", "", reason)
+        raise RuntimeError(reason[:300] or "yt-dlp failed")
+    return text
+
+
 def ytdlp_list(ytdlp, url, limit=None):
-    """List a channel's uploads, newest first: {"id", "name", "entries": [{vid, title, duration}]}."""
-    cmd = [*ytdlp, "--flat-playlist", "--no-warnings", "-J"]
+    """List a channel's uploads, newest first: {"id", "name", "entries": [{vid, title, duration, published}]}."""
+    cmd = [*ytdlp, *FLAT_LIST]
     if limit:
         cmd += ["--playlist-end", str(limit)]
-    out = subprocess.run(cmd + ["--", url], capture_output=True, text=True, timeout=600)
-    if out.returncode != 0:
-        raise RuntimeError((out.stderr or "yt-dlp failed").strip()[-300:])
-    data = json.loads(out.stdout)
-    entries = [{"vid": e["id"], "title": e.get("title") or "", "duration": e.get("duration")}
+    data = json.loads(run_ytdlp(cmd + ["--", url], timeout=600))
+    entries = [{"vid": e["id"], "title": e.get("title") or "", "duration": e.get("duration"),
+                "published": e.get("timestamp")}
                for e in data.get("entries") or [] if e and VID_RE.fullmatch(e.get("id") or "")]
     return {"id": data.get("channel_id"), "name": data.get("channel") or data.get("uploader"), "entries": entries}
 
 
 def ytdlp_search(ytdlp, query, limit):
     """YouTube's own search results for a phrase, in its order, without Shorts and live streams."""
-    out = subprocess.run([*ytdlp, "--flat-playlist", "--no-warnings", "-J", "--", f"ytsearch{int(limit)}:{query}"],
-                         capture_output=True, text=True, timeout=120)
-    if out.returncode != 0:
-        raise RuntimeError((out.stderr or "yt-dlp failed").strip()[-300:])
+    out = run_ytdlp([*ytdlp, *FLAT_LIST, "--", f"ytsearch{int(limit)}:{query}"], timeout=30)
     found = []
-    for e in json.loads(out.stdout).get("entries") or []:
+    for e in json.loads(out).get("entries") or []:
         if not e or not VID_RE.fullmatch(e.get("id") or "") or "/shorts/" in (e.get("url") or ""):
             continue
         if not isinstance(e.get("duration"), (int, float)) or e["duration"] < MIN_SECONDS:
@@ -160,7 +194,7 @@ def ytdlp_search(ytdlp, query, limit):
         views = e.get("view_count")
         found.append({"vid": e["id"], "title": e.get("title") or "", "channel": e.get("channel") or e.get("uploader"),
                       "channel_id": e.get("channel_id"), "duration": e["duration"],
-                      "views": views if isinstance(views, int) else None})
+                      "views": views if isinstance(views, int) else None, "published": e.get("timestamp")})
     return found
 
 
@@ -174,23 +208,18 @@ def ytdlp_download(ytdlp, vid, dest, tmp, height=720):
            "-P", dest, "-P", "temp:" + tmp,  # partial files stay out of the Plex folder
            "-o", name + ".%(ext)s", "-o", "thumbnail:" + name + "-thumb.%(ext)s",
            "--print", "after_move:filepath", "--", f"https://www.youtube.com/watch?v={vid}"]
-    out = subprocess.run(cmd, capture_output=True, text=True, timeout=3 * 3600)
-    lines = [line for line in out.stdout.splitlines() if line.strip()]
-    if out.returncode != 0 or not lines:
-        raise RuntimeError((out.stderr or "yt-dlp failed").strip()[-300:])
-    return lines[-1]
+    return run_ytdlp(cmd, timeout=3 * 3600).splitlines()[-1]
 
 
 def ytdlp_describe(ytdlp, vid):
-    """The uploader's description plus upload date (YYYYMMDD) and views. No download."""
+    """What the video's own page says: the uploader's description, upload_date (YYYYMMDD) and more. No download."""
     # Nothing is played here, so yt-dlp need not unlock the video formats: that is most of its work.
-    out = subprocess.run([*ytdlp, "--skip-download", "--no-playlist", "--no-warnings",
-                          "--no-js-runtimes", "--extractor-args", "youtube:skip=hls,dash",
-                          "--print", "%(.{description,upload_date,view_count})j",
-                          "--", f"https://www.youtube.com/watch?v={vid}"], capture_output=True, text=True, timeout=120)
-    if out.returncode != 0 or not out.stdout.strip():
-        raise RuntimeError((out.stderr or "yt-dlp failed").strip()[-300:])
-    return json.loads(out.stdout.strip().splitlines()[-1])
+    out = run_ytdlp([*ytdlp, "--skip-download", "--no-playlist", "--no-warnings",
+                     "--no-js-runtimes", "--extractor-args", "youtube:skip=hls,dash",
+                     "--print",
+                     "%(.{title,channel,channel_id,duration,description,upload_date,timestamp,view_count})j",
+                     "--", f"https://www.youtube.com/watch?v={vid}"], timeout=120)
+    return json.loads(out.splitlines()[-1])
 
 
 def fetch_rss(channel_id):
@@ -212,20 +241,47 @@ def fetch_rss(channel_id):
     return out
 
 
+def finished(progress, duration):
+    """True when only the end is left: the last 3 minutes, or the last fifth of a short video."""
+    return bool(duration) and duration - progress <= min(180, duration / 5)
+
+
+def place(progress, duration):
+    """Seconds to go on from, 0 when the video was hardly started or stopped at its end. Also an SQLite function."""
+    return progress if progress > STARTED and not finished(progress, duration) else 0
+
+
+def clean(text):
+    """What the user typed: single spaces, 100 characters at most. Empty for anything but text."""
+    return " ".join(text.split())[:100].rstrip() if isinstance(text, str) else ""
+
+
+def fold(text):
+    """The words of a text as the search compares them: small letters, no accents or apostrophes, one space before
+    each. Also an SQLite function."""
+    plain = "".join(c for c in unicodedata.normalize("NFKD", text)
+                    if c not in "'\u2019" and not unicodedata.combining(c))
+    return " " + " ".join(re.findall(r"\w+", plain.lower()))
+
+
 def flags(row):
-    return {"liked": bool(row["liked"]), "later": bool(row["later"]), "watched": row["watched_at"] is not None,
-            "progress": row["progress"] or 0, "seen_duration": row["seen_duration"]}
+    progress, duration = row["progress"] or 0, row["seen_duration"]
+    return {"liked": bool(row["liked"]), "later": bool(row["later"]), "hidden": bool(row["hidden"]),
+            "watched": row["watched_at"] is not None or finished(progress, duration),
+            "place": place(progress, duration), "progress": progress, "seen_duration": duration,
+            "seen_at": row["seen_at"]}
 
 
 def found_card(row):
     return {"vid": row["vid"], "source": "yt", "title": row["title"], "channel": row["channel"],
-            "channel_id": None, "duration": row["duration"], "views": row["views"], "published": None, **flags(row)}
+            "channel_id": None, "duration": row["duration"], "views": row["views"],
+            "published": row["published"], **flags(row)}
 
 
 def sub_card(row):
     return {"vid": row["vid"], "source": "sub", "title": row["title"], "channel": row["channel"],
             "channel_id": row["channel_id"], "duration": row["duration"], "views": row["views"],
-            "published": None if row["date_approx"] else row["published"], **flags(row)}
+            "published": row["published"], **flags(row)}
 
 
 class App:
@@ -247,6 +303,11 @@ class App:
         self.search_youtube = search or (lambda query, limit: ytdlp_search(ytdlp, query, limit))
         with self.connect() as con:
             con.executescript(STATE_SCHEMA)
+            for table, column in (("state", "seen_at"), ("found_videos", "published")):
+                if column not in [r["name"] for r in con.execute(f"PRAGMA table_info({table})")]:
+                    con.execute(f"ALTER TABLE {table} ADD COLUMN {column} INTEGER")
+            # Rows from before the column, or from an older server that ran again after a rollback.
+            con.execute(f"UPDATE state SET seen_at = updated_at WHERE seen_at IS NULL AND {SEEN}")
 
     @contextlib.contextmanager
     def connect(self):
@@ -256,6 +317,8 @@ class App:
             con.row_factory = sqlite3.Row
             con.execute("PRAGMA journal_mode = WAL")
             con.execute("PRAGMA foreign_keys = ON")
+            con.create_function("place", 2, place)
+            con.create_function("fold", 1, fold)
             with con:
                 yield con
         finally:
@@ -291,7 +354,7 @@ class App:
                     print(f"video {entry['vid']}: {e}", file=sys.stderr, flush=True)
             error = None
         except Exception as e:
-            error = str(e)[-300:]
+            error = str(e)
         with self.connect() as con:
             con.execute("UPDATE channels SET refreshed_at = ?, error = ? WHERE id = ?",
                         (int(time.time()), error, channel_id))
@@ -299,7 +362,7 @@ class App:
 
     def store_listing(self, listing):
         """Upsert a newest-first listing. The feed gives exact dates and descriptions for recent uploads;
-        older ones get a date estimate that keeps the channel's own order."""
+        older ones keep their first rounded date, and are sorted by an estimate that keeps the channel's own order."""
         channel_id = listing["id"]
         try:
             feed = self.rss(channel_id)
@@ -309,6 +372,8 @@ class App:
         with self.connect() as con:
             if not con.execute("SELECT 1 FROM channels WHERE id = ?", (channel_id,)).fetchone():
                 return
+            for vid, (published, _, _) in feed.items():  # before the rows are read, it moves them
+                self.store_upload_time(con, vid, published)
             existing = {r["vid"]: r for r in con.execute(
                 "SELECT vid, sort_key, date_approx, published, views FROM sub_videos WHERE channel_id = ?",
                 (channel_id,))}
@@ -325,14 +390,31 @@ class App:
                 elif old:
                     sort_key, approx = old["sort_key"], old["date_approx"]
                 else:
-                    sort_key, approx = last_key - DAY, 1
+                    sort_key, approx = min(e["published"] or last_key - DAY, last_key - 1), 1
+                    next_key = max((r["sort_key"] for r in existing.values() if r["sort_key"] < last_key), default=0)
+                    if sort_key <= next_key:  # listed above that one, whatever its rounded date says
+                        sort_key = (next_key + last_key) / 2
                 last_key = sort_key
                 con.execute(
                     "INSERT INTO sub_videos (vid, channel_id, title, duration, views, published, sort_key, date_approx) "
                     "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(vid) DO UPDATE SET title = excluded.title, "
                     "duration = COALESCE(excluded.duration, duration), views = excluded.views, "
                     "published = excluded.published, sort_key = excluded.sort_key, date_approx = excluded.date_approx",
-                    (e["vid"], channel_id, e["title"], e["duration"], views, published, sort_key, approx))
+                    (e["vid"], channel_id, e["title"], e["duration"], views, published or e["published"], sort_key,
+                     approx))
+
+    def store_upload_time(self, con, vid, exact):
+        """An estimated upload time becomes exact. The channel's older estimates move back until they are below it."""
+        old = con.execute("SELECT channel_id, sort_key FROM sub_videos WHERE vid = ? AND date_approx = 1",
+                          (vid,)).fetchone()
+        if not old:
+            return
+        older = "WHERE channel_id = ? AND date_approx = 1 AND sort_key < ?"
+        newest = con.execute(f"SELECT MAX(sort_key) FROM sub_videos {older}", tuple(old)).fetchone()[0]
+        if newest and newest >= exact:
+            con.execute(f"UPDATE sub_videos SET sort_key = sort_key - ? {older}", (newest - exact + 1, *old))
+        con.execute("UPDATE sub_videos SET published = ?, sort_key = ?, date_approx = 0 WHERE vid = ?",
+                    (exact, exact, vid))
 
     def refresh_all(self):
         if not self.refresh_lock.acquire(blocking=False):
@@ -371,10 +453,13 @@ class App:
 
     def store_found(self, con, entries):
         con.executemany(
-            "INSERT INTO found_videos (vid, title, channel, channel_id, duration, views, found_at) VALUES (?,?,?,?,?,?,?) "
-            "ON CONFLICT(vid) DO UPDATE SET title = excluded.title, views = COALESCE(excluded.views, views)",
-            [(e["vid"], e["title"], e["channel"], e["channel_id"], e["duration"], e["views"], int(time.time()))
-             for e in entries])
+            # The first date stays: YouTube rounds an age more, the older the video gets.
+            "INSERT INTO found_videos (vid, title, channel, channel_id, duration, views, published, found_at) "
+            "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(vid) DO UPDATE SET title = excluded.title, "
+            "channel = COALESCE(channel, excluded.channel), channel_id = COALESCE(channel_id, excluded.channel_id), "
+            "views = COALESCE(excluded.views, views), published = COALESCE(published, excluded.published)",
+            [(e["vid"], e["title"], e["channel"], e["channel_id"], e["duration"], e["views"], e["published"],
+              int(time.time())) for e in entries])
 
     def refresh_interest(self, interest_id):
         """Search YouTube for the interest and replace its results. Old results survive a failed search."""
@@ -385,7 +470,7 @@ class App:
         try:
             entries, error = self.search_youtube(row["name"], INTEREST_RESULTS), None
         except Exception as e:
-            entries, error = None, str(e)[-300:] or "Search failed"
+            entries, error = None, str(e) or "Search failed"
         with self.connect() as con:
             if entries is not None:
                 self.store_found(con, entries)
@@ -405,7 +490,7 @@ class App:
             self.refresh_interest(interest_id)
 
     def add_interest(self, name):
-        name = " ".join(name.split()) if isinstance(name, str) else ""
+        name = clean(name)
         if not 2 <= len(name) <= 60:
             raise HttpError(400, "Name the interest in 2 to 60 characters")
         with self.connect() as con:
@@ -430,13 +515,13 @@ class App:
                 "ORDER BY i.name COLLATE NOCASE")]}
 
     def for_you_vids(self, con, interest=None):
-        """Unwatched results of every interest, taken in turns: each interest's 1st, then each one's 2nd..."""
+        """Unopened results of every interest, taken in turns: each interest's 1st, then each one's 2nd..."""
         where, args = "", []
         if interest:
             where, args = " AND iv.interest_id = ?", [interest]
         return list(dict.fromkeys(r["vid"] for r in con.execute(
             "SELECT iv.vid FROM interest_videos iv LEFT JOIN state s ON s.vid = iv.vid "
-            f"WHERE s.watched_at IS NULL AND COALESCE(s.hidden, 0) = 0{where} ORDER BY iv.rank, iv.interest_id", args)))
+            f"WHERE {UNOPENED}{where} ORDER BY iv.rank, iv.interest_id", args)))
 
     def for_you(self, q):
         offset = int_arg(q, "offset")
@@ -499,7 +584,7 @@ class App:
                 raise RuntimeError(f"Only {free_gb:.0f} GB free on the homelab, download skipped")
             path = self.download(row["vid"])
         except Exception as e:
-            error = str(e)[-300:] or "Download failed"
+            error = str(e) or "Download failed"
             print(f"download {row['vid']} failed: {error}", file=sys.stderr, flush=True)
         with self.connect() as con:
             con.execute("UPDATE downloads SET status = ?, error = ?, path = ?, finished_at = ? WHERE vid = ?",
@@ -531,22 +616,26 @@ class App:
         return [found[v] for v in vids if v in found]
 
     def home(self):
-        shelves = []
+        shelves, since = [], time.time() - HOME_AGE
 
-        def add(key, title, videos, link=None):
+        def add(key, title, videos, link):
             if videos:
                 shelves.append({"id": key, "title": title, "link": link, "videos": videos})
 
         with self.connect() as con:
-            add("continue", "Continue watching", self.cards(con, [r["vid"] for r in con.execute(
-                "SELECT vid FROM state WHERE progress > 30 AND watched_at IS NULL AND hidden = 0 "
-                "ORDER BY updated_at DESC LIMIT 6")]))
-            add("subs", "New from your channels", [sub_card(r) for r in con.execute(
-                f"{SUB_SELECT} WHERE v.date_approx = 0 AND s.watched_at IS NULL AND COALESCE(s.hidden, 0) = 0 "
-                "ORDER BY v.sort_key DESC LIMIT ?", (SHELF,))], "#/subs")
-            add("foryou", "For you", self.cards(con, self.for_you_vids(con)[:2 * SHELF]), "#/foryou")
-            add("later", "Watch later", self.cards(con, [r["vid"] for r in con.execute(
-                "SELECT vid FROM state WHERE later = 1 ORDER BY updated_at DESC LIMIT ?", (SHELF,))]), "#/later")
+            started = self.cards(con, [r["vid"] for r in con.execute(
+                f"SELECT vid FROM state WHERE {UNFINISHED} AND seen_at > ? ORDER BY seen_at DESC", (since,))])[:SHELF]
+            add("continue", "Continue watching", started, "#/history/unfinished")
+            add("subs", "New from your channels", self.cards(con, [r["vid"] for r in con.execute(
+                "SELECT vid FROM (SELECT v.vid, v.sort_key, "
+                "ROW_NUMBER() OVER (PARTITION BY v.channel_id ORDER BY v.sort_key DESC) AS nth "
+                "FROM sub_videos v LEFT JOIN state s ON s.vid = v.vid "
+                f"WHERE v.date_approx = 0 AND v.sort_key > ? AND {UNOPENED}) "
+                "WHERE nth <= 2 ORDER BY sort_key DESC LIMIT ?", (since, 2 * SHELF))]), "#/subs")
+            saved = self.cards(con, [r["vid"] for r in con.execute(
+                "SELECT vid FROM state WHERE later = 1 ORDER BY updated_at DESC")])
+            add("later", "Watch later", [card for card in saved if card not in started][:SHELF], "#/later")
+            add("foryou", "For you", self.cards(con, self.for_you_vids(con)[:SHELF]), "#/foryou")
         return {"shelves": shelves}
 
     def subs(self, q):
@@ -568,102 +657,162 @@ class App:
                 "ORDER BY c.name COLLATE NOCASE")]}
 
     def search(self, q):
-        """Your channels by title, then a live YouTube search. The results are kept so they can be played."""
-        text = " ".join((q.get("q") or "").split())[:100]
-        if not text:
-            return {"subs": [], "youtube": [], "error": None}
-        like = "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-        try:
-            entries, error = self.search_youtube(text, SEARCH_RESULTS), None
-        except Exception as e:
-            entries, error = [], str(e)[-300:] or "Search failed"
+        """Your channels, and a live YouTube search unless in=channels. The results are kept so they can be played."""
+        text = clean(q.get("q"))
+        entries, error = [], None
+        if text and q.get("in") != "channels":
+            try:
+                entries = self.search_youtube(text, SEARCH_RESULTS)
+            except Exception as e:
+                error = str(e) or "Search failed"
         with self.connect() as con:
-            subs = [sub_card(r) for r in con.execute(
-                f"{SUB_SELECT} WHERE v.title LIKE ? ESCAPE '\\' ORDER BY v.sort_key DESC LIMIT 24", (like,))]
             self.store_found(con, entries)
-            return {"subs": subs, "youtube": self.cards(con, [e["vid"] for e in entries]), "error": error}
+            return {"subs": self.search_channels(con, text), "youtube": self.cards(con, [e["vid"] for e in entries]),
+                    "error": error}
+
+    def search_channels(self, con, text):
+        """Every typed word begins a word of the title or of the channel's name."""
+        words = fold(text).split()
+        if not words:
+            return []
+        every = " AND ".join(["instr(fold(v.title || ' ' || c.name), ?) > 0"] * len(words))
+        # By the date on the card: an estimated sort_key is only good within its channel.
+        return [sub_card(r) for r in con.execute(
+            f"{SUB_SELECT} WHERE {every} ORDER BY COALESCE(v.published, v.sort_key) DESC, v.sort_key DESC LIMIT 24",
+            [" " + word for word in words])]
+
+    def searches(self):
+        with self.connect() as con:
+            return {"searches": [r["q"] for r in con.execute(
+                "SELECT q FROM searches ORDER BY used_at DESC LIMIT 6")]}
 
     def video(self, vid):
         with self.connect() as con:
-            sub = con.execute(f"{SUB_SELECT} WHERE v.vid = ?", (vid,)).fetchone()
-            found = con.execute(f"{FOUND_SELECT} WHERE v.vid = ?", (vid,)).fetchone()
-            if not sub and not found:
-                raise HttpError(404, "Unknown video")
-            out = {"video": sub_card(sub) if sub else found_card(found), "more": []}
-            if sub:
-                out["more"] = [sub_card(r) for r in con.execute(
-                    f"{SUB_SELECT} WHERE v.channel_id = ? AND v.vid != ? ORDER BY v.sort_key DESC LIMIT ?",
-                    (sub["channel_id"], vid, SHELF))]
-            out["related"] = self.cards(con, [r["vid"] for r in con.execute(  # same interest
+            known = con.execute(KNOWN_TITLE, (vid, vid)).fetchone()
+        if not known:
+            self.look_up(vid)
+        with self.connect() as con:
+            more = con.execute(  # same channel: the next upload after this one, then the newest
+                f"{SUB_SELECT} JOIN sub_videos this ON this.channel_id = v.channel_id "
+                f"WHERE this.vid = ? AND v.vid != this.vid AND {UNOPENED} "
+                "ORDER BY v.vid = (SELECT vid FROM sub_videos WHERE channel_id = this.channel_id "
+                "AND sort_key > this.sort_key ORDER BY sort_key LIMIT 1) DESC, v.sort_key DESC LIMIT ?", (vid, MORE))
+            related = con.execute(  # same interest
                 "SELECT b.vid FROM interest_videos a JOIN interest_videos b ON b.interest_id = a.interest_id "
-                "WHERE a.vid = ? AND b.vid != ? ORDER BY b.rank LIMIT ?", (vid, vid, SHELF))])
-            out["download"] = self.download_status(con, vid)
-        return out
+                f"LEFT JOIN state s ON s.vid = b.vid WHERE a.vid = ? AND b.vid != a.vid AND {UNOPENED} "
+                "GROUP BY b.vid ORDER BY MIN(b.rank) LIMIT ?", (vid, MORE))
+            return {"video": self.cards(con, [vid])[0], "more": [sub_card(r) for r in more],
+                    "related": self.cards(con, [r["vid"] for r in related]),
+                    "download": self.download_status(con, vid)}
+
+    def look_up(self, vid):
+        """Ask YouTube about a video that was in no list, and keep it like a search result."""
+        if not VID_RE.fullmatch(vid):
+            raise HttpError(404, "Unknown video")
+        try:
+            info = self.describe(vid)
+        except Exception as e:
+            raise HttpError(404, f"Could not open that video: {e}")
+        with self.connect() as con:
+            self.store_found(con, [{"vid": vid, "title": info.get("title") or "", "channel": info.get("channel"),
+                                    "channel_id": info.get("channel_id"), "duration": info.get("duration"),
+                                    "views": info.get("view_count"), "published": info.get("timestamp")}])
+            self.store_description(con, vid, info.get("description"), info.get("upload_date"), info.get("view_count"))
 
     def store_description(self, con, vid, text, upload_date, views):
         con.execute("INSERT OR REPLACE INTO descriptions VALUES (?,?,?,?,?)",
-                    (vid, text[:20000], upload_date, views, int(time.time())))
+                    (vid, str(text or "")[:20000], upload_date, views if isinstance(views, int) else None,
+                     int(time.time())))
 
     def description(self, vid, ahead=False):
-        """Served from state.db. The hourly refresh stores new uploads; the rest come from YouTube on first view."""
+        """Served from state.db. The hourly refresh stores new uploads; the rest come from YouTube on first view.
+        Ahead, YouTube is also asked when only the exact upload time is missing."""
         sql = "SELECT text, upload_date, views FROM descriptions WHERE vid = ?"
         with self.connect() as con:
             row = con.execute(sql, (vid,)).fetchone()
             if not row and not con.execute(KNOWN_TITLE, (vid, vid)).fetchone():
                 raise HttpError(404, "Unknown video")
-        if not row:
+            estimate = ahead and con.execute(
+                "SELECT 1 FROM sub_videos WHERE vid = ? AND date_approx = 1", (vid,)).fetchone()
+        if not row or estimate:
             try:
                 info = self.describe(vid)
             except Exception as e:
                 raise HttpError(502, f"Could not read the description: {e}")
-            views = None if ahead else info.get("view_count")  # fetched ahead, it is outdated by the first view
             with self.connect() as con:
-                self.store_description(con, vid, str(info.get("description") or ""), info.get("upload_date"),
-                                       views if isinstance(views, int) else None)
-                row = con.execute(sql, (vid,)).fetchone()
+                if not row:
+                    views = None if ahead else info.get("view_count")  # fetched ahead, it is outdated by the first view
+                    self.store_description(con, vid, info.get("description"), info.get("upload_date"), views)
+                    row = con.execute(sql, (vid,)).fetchone()
+                if ahead and info.get("timestamp"):
+                    self.store_upload_time(con, vid, info["timestamp"])
         return {"text": row["text"], "upload_date": row["upload_date"], "views": row["views"]}
 
     def listing(self, q):
         kind, offset = q.get("kind"), int_arg(q, "offset")
-        where = {"later": "later = 1", "liked": "liked = 1",
-                 "history": "(watched_at IS NOT NULL OR progress > 0)"}.get(kind)
+        where, order = {"later": ("later = 1", "updated_at"), "liked": ("liked = 1", "updated_at"),
+                        "history": (SEEN, "seen_at"), "unfinished": (UNFINISHED, "seen_at")}.get(kind, (None, None))
         if not where:
-            raise HttpError(400, "kind must be later, liked or history")
+            raise HttpError(400, "kind must be later, liked, history or unfinished")
         with self.connect() as con:
             vids = [r["vid"] for r in con.execute(
-                f"SELECT vid FROM state WHERE {where} ORDER BY updated_at DESC LIMIT ? OFFSET ?", (PAGE + 1, offset))]
+                f"SELECT vid FROM state WHERE {where} ORDER BY {order} DESC LIMIT ? OFFSET ?", (PAGE + 1, offset))]
             return page(self.cards(con, vids[:PAGE]), offset, more=len(vids) > PAGE)
 
     # ---- writes ----
 
     def set_state(self, body):
+        """Store what changed. Progress makes it a report of the player, "watched" alone is a mark made by hand."""
         vid = body.get("vid")
         if not isinstance(vid, str) or not VID_RE.fullmatch(vid):
             raise HttpError(400, "vid required")
         now = int(time.time())
-        sets, args = ["updated_at = ?"], [now]
+        new = {"updated_at": now}
         for key in ("liked", "later", "hidden"):
             if key in body:
-                sets.append(f"{key} = ?")
-                args.append(1 if body[key] else 0)
+                new[key] = 1 if body[key] else 0
         for key in ("progress", "duration"):
             if isinstance(body.get(key), (int, float)) and body[key] >= 0:
-                sets.append(f"{key} = ?")
-                args.append(float(body[key]))
-        if "watched" in body:
-            sets.append("watched_at = ?")
-            args.append(now if body["watched"] else None)
-            if not body["watched"] and "progress" not in body:
-                sets.append("progress = 0")
+                new[key] = float(body[key])
+        reported = "progress" in new
+        if reported or body.get("watched"):
+            new["seen_at"] = now
+        sql = f"SELECT {STATE_COLUMNS} FROM state s WHERE s.vid = ?"
         with self.connect() as con:
             con.execute("INSERT OR IGNORE INTO state (vid, updated_at) VALUES (?, ?)", (vid, now))
-            con.execute(f"UPDATE state SET {', '.join(sets)} WHERE vid = ?", args + [vid])
-            row = con.execute("SELECT liked, later, watched_at, progress, duration AS seen_duration "
-                              "FROM state WHERE vid = ?", (vid,)).fetchone()
-        return {"vid": vid, **flags(row)}
+            old = con.execute(sql, (vid,)).fetchone()
+            if "watched" in body:
+                new["watched_at"] = now if body["watched"] else None
+                if not reported:
+                    new["progress"] = 0
+                    if body["watched"]:
+                        new.setdefault("later", 0)
+            elif reported and finished(old["progress"], old["seen_duration"]):
+                # Playing again overwrites the end it was seen to, and a row from an older server has no mark yet.
+                new["watched_at"] = old["watched_at"] or old["seen_at"]
+            elif reported and finished(new["progress"], new.get("duration", old["seen_duration"])):
+                new["watched_at"] = now
+                new.setdefault("later", 0)
+            sets = ", ".join(f"{key} = ?" for key in new)
+            con.execute(f"UPDATE state SET {sets} WHERE vid = ?", (*new.values(), vid))
+            return {"vid": vid, **flags(con.execute(sql, (vid,)).fetchone())}
+
+    def set_search(self, text, remembered):
+        """Remember the words, in the newest spelling, or forget them."""
+        words = clean(text)
+        if not words:
+            raise HttpError(400, "q required")
+        with self.connect() as con:
+            con.execute("DELETE FROM searches WHERE q = ?", (words,))
+            if remembered:
+                con.execute("INSERT INTO searches (q, used_at) VALUES (?,?)", (words, int(time.time())))
+        return self.searches()
 
     def unsubscribe(self, channel_id):
+        """The channel's videos go with it, except the ones you played or marked: they stay like search results."""
         with self.connect() as con:
+            self.store_found(con, con.execute(
+                f"{SUB_SELECT} WHERE v.channel_id = ? AND s.vid IS NOT NULL", (channel_id,)).fetchall())
             if con.execute("DELETE FROM channels WHERE id = ?", (channel_id,)).rowcount == 0:
                 raise HttpError(404, "Unknown channel")
         return {"ok": True}
@@ -701,6 +850,12 @@ class App:
                 return 200, self.for_you(q)
             if route == ("GET", "search", 1):
                 return 200, self.search(q)
+            if route == ("GET", "searches", 1):
+                return 200, self.searches()
+            if route == ("POST", "searches", 1):
+                return 200, self.set_search(body.get("q"), remembered=True)
+            if route == ("DELETE", "searches", 1):
+                return 200, self.set_search(q.get("q"), remembered=False)
             if route == ("GET", "video", 2):
                 return 200, self.video(parts[1])
             if route == ("GET", "list", 1):
