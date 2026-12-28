@@ -11,6 +11,10 @@ class Fold(unittest.TestCase):
     def test_every_way_to_write_a_letter_with_an_accent(self):
         self.assertEqual([tube.fold(word) for word in ("brașov", "braşov", "brașov", "BRAȘOV")], [" brasov"] * 4)
 
+    def test_an_apostrophe_does_not_cut_a_word(self):
+        self.assertEqual([tube.fold(word) for word in ("Don't", "don’t", "dont")], [" dont"] * 3)
+        self.assertEqual(tube.fold("Rock 'n’ roll"), " rock n roll")
+
     def test_only_signs_are_no_words(self):
         self.assertEqual(tube.fold("?! % 🎄").split(), [])
 
@@ -30,6 +34,12 @@ class OwnChannels(TubeCase):
     def test_capitals_and_accents_do_not_count(self):
         for words in ("acoperis", "ACOPERIȘ", "acoperiş", "Repari"):
             self.assertEqual(self.found(words), [self.roof], words)
+
+    def test_apostrophes_do_not_count(self):
+        vids = self.follow("Daily Vlog", 4, 5, 6, titles=[
+            "Why I don't use a table saw", "You don’t need this", "Dont buy a cheap plane"])
+        for words in ("dont", "don't", "don’t", "DON’T"):
+            self.assertEqual(self.found(words), vids, words)
 
     def test_every_word_counts_in_any_order(self):
         self.assertEqual((self.found("jig dovetail"), self.found("jig clock")), ([self.jig], []))

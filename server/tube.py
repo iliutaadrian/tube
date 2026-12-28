@@ -255,9 +255,10 @@ def clean(text):
 
 
 def fold(text):
-    """The words of a text as the search compares them: small letters, no accents, one space before each.
-    Also an SQLite function."""
-    plain = "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
+    """The words of a text as the search compares them: small letters, no accents or apostrophes, one space before
+    each. Also an SQLite function."""
+    plain = "".join(c for c in unicodedata.normalize("NFKD", text)
+                    if c not in "'\u2019" and not unicodedata.combining(c))
     return " " + " ".join(re.findall(r"\w+", plain.lower()))
 
 
