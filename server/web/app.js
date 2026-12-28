@@ -316,7 +316,7 @@
     const mine = renderId;
     await loadYouTubeApi();
     if (mine !== renderId || !document.getElementById("frame")) return;
-    let done = false;
+    let done = false, captionsSet = false;
     const report = (ended) => {
       if (!player || typeof player.getCurrentTime !== "function") return;
       const at = player.getCurrentTime() || 0, total = player.getDuration() || 0;
@@ -325,7 +325,13 @@
       if (!done && (ended || at / total >= 0.9)) { body.watched = true; body.later = false; done = true; }
       api("state", { method: "POST", body }).catch(() => {});
     };
-    player = new YT.Player("frame", { events: { onStateChange: (e) => {
+    // No embed parameter turns captions off. Only once per video, so the CC button still works.
+    const captionsOff = () => {
+      if (captionsSet || !player.getOptions().includes("captions")) return;
+      captionsSet = true;
+      player.setOption("captions", "track", {});
+    };
+    player = new YT.Player("frame", { events: { onApiChange: captionsOff, onStateChange: (e) => {
       clearInterval(ticker); ticker = null;
       if (e.data === YT.PlayerState.PLAYING) ticker = setInterval(() => report(false), 15000);
       if (e.data === YT.PlayerState.PAUSED) report(false);
