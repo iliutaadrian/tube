@@ -182,6 +182,9 @@ class ChannelVideos(TubeCase):
     def test_five_uploads_of_one_day_keep_their_order(self):
         self.come_at_once(0.06, 0.13, 0.16, 0.26, 0.37, earlier=0.4)
 
+    def test_four_uploads_of_several_days_keep_their_order(self):
+        self.come_at_once(1.2, 1.9, 2.9, 3.4, earlier=3.6)
+
     def test_a_rounded_date_does_not_lift_a_video_above_a_newer_one(self):
         _, older = self.follow("Bench Notes", 1.25, 1.75, in_feed=1)
         self.assertEqual(self.dates()[older], (self.now - DAY, self.now - 1.25 * DAY - 1, 1))
@@ -235,14 +238,23 @@ class ChannelVideos(TubeCase):
         self.follow("Sea Stories", *range(1, 21), in_feed=0)
         self.follow("Bench Notes", 3.2, 4.2)
         before = self.dates()
-        self.upload("lateUpload1", 2.9)  # listed days after it came, the server was off
+        self.upload("lateUpload1", 2.95)  # both listed days after they came, the server was off
+        self.upload("lateUpload2", 2.9)
         self.upload("freshUpload")
-        self.says("lateUpload1", timestamp=int(self.now - 2.9 * DAY))
+        self.says("lateUpload2", timestamp=int(self.now - 2.9 * DAY))
         self.refresh()
         after = self.dates()
         self.assertEqual(after.pop("freshUpload"), (self.now - 7200, self.now - 7200, 1))
-        self.assertEqual(after.pop("lateUpload1"), (self.now - 2.9 * DAY, self.now - 2.9 * DAY, 0))
+        self.assertEqual(after.pop("lateUpload2"), (self.now - 2.9 * DAY, self.now - 2.9 * DAY, 0))
+        self.assertEqual(after.pop("lateUpload1"), (self.now - 2 * DAY, self.now - 2.9 * DAY - 1, 1))
         self.assertEqual(after, before)
+
+    def test_older_estimates_move_only_until_they_are_below_the_exact_time(self):
+        vids = self.follow("Bench Notes", 1.99, 2.1, 3.1, in_feed=0)
+        self.says(vids[0], timestamp=self.now - 2 * DAY)
+        self.refresh()
+        self.assertEqual([self.dates()[vid][1] for vid in vids],
+                         [self.now - 2 * DAY, self.now - 2 * DAY - 1, self.now - 3 * DAY - 1])
 
     def test_an_exact_time_newer_than_the_estimate_moves_nothing(self):
         self.follow("Bench Notes", 3.2, 4.2, 5.2, in_feed=1)

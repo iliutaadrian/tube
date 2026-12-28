@@ -402,16 +402,15 @@ class App:
                      approx))
 
     def store_upload_time(self, con, vid, exact):
-        """An estimated upload time becomes exact. The channel's older estimates move back as far as this one does,
-        or they would now stand above it."""
+        """An estimated upload time becomes exact. The channel's older estimates move back until they are below it."""
         old = con.execute("SELECT channel_id, sort_key FROM sub_videos WHERE vid = ? AND date_approx = 1",
                           (vid,)).fetchone()
         if not old:
             return
-        if exact < old["sort_key"]:
-            con.execute("UPDATE sub_videos SET sort_key = sort_key - ? "
-                        "WHERE channel_id = ? AND date_approx = 1 AND sort_key < ?",
-                        (old["sort_key"] - exact, old["channel_id"], old["sort_key"]))
+        older = "WHERE channel_id = ? AND date_approx = 1 AND sort_key < ?"
+        newest = con.execute(f"SELECT MAX(sort_key) FROM sub_videos {older}", tuple(old)).fetchone()[0]
+        if newest and newest >= exact:
+            con.execute(f"UPDATE sub_videos SET sort_key = sort_key - ? {older}", (newest - exact + 1, *old))
         con.execute("UPDATE sub_videos SET published = ?, sort_key = ?, date_approx = 0 WHERE vid = ?",
                     (exact, exact, vid))
 
