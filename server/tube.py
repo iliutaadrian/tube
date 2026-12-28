@@ -660,32 +660,40 @@ class App:
     # ---- writes ----
 
     def set_state(self, body):
+        """Store what changed. Progress makes it a report of the player, "watched" alone is a mark made by hand."""
         vid = body.get("vid")
         if not isinstance(vid, str) or not VID_RE.fullmatch(vid):
             raise HttpError(400, "vid required")
         now = int(time.time())
-        sets, args = ["updated_at = ?"], [now]
+        new = {"updated_at": now}
         for key in ("liked", "later", "hidden"):
             if key in body:
-                sets.append(f"{key} = ?")
-                args.append(1 if body[key] else 0)
+                new[key] = 1 if body[key] else 0
         for key in ("progress", "duration"):
             if isinstance(body.get(key), (int, float)) and body[key] >= 0:
-                sets.append(f"{key} = ?")
-                args.append(float(body[key]))
-        if "watched" in body:
-            sets.append("watched_at = ?")
-            args.append(now if body["watched"] else None)
-            if not body["watched"] and "progress" not in body:
-                sets.append("progress = 0")
-        if "progress" in body or body.get("watched"):
-            sets.append("seen_at = ?")
-            args.append(now)
+                new[key] = float(body[key])
+        reported = "progress" in new
+        if reported or body.get("watched"):
+            new["seen_at"] = now
+        sql = f"SELECT {STATE_COLUMNS} FROM state s WHERE s.vid = ?"
         with self.connect() as con:
             con.execute("INSERT OR IGNORE INTO state (vid, updated_at) VALUES (?, ?)", (vid, now))
-            con.execute(f"UPDATE state SET {', '.join(sets)} WHERE vid = ?", args + [vid])
-            row = con.execute(f"SELECT {STATE_COLUMNS} FROM state s WHERE s.vid = ?", (vid,)).fetchone()
-        return {"vid": vid, **flags(row)}
+            old = con.execute(sql, (vid,)).fetchone()
+            if "watched" in body:
+                new["watched_at"] = now if body["watched"] else None
+                if not reported:
+                    new["progress"] = 0
+                    if body["watched"]:
+                        new.setdefault("later", 0)
+            elif reported and finished(old["progress"], old["seen_duration"]):
+                # Playing again overwrites the end it was seen to, and a row from an older server has no mark yet.
+                new["watched_at"] = old["watched_at"] or old["seen_at"]
+            elif reported and finished(new["progress"], new.get("duration", old["seen_duration"])):
+                new["watched_at"] = now
+                new.setdefault("later", 0)
+            sets = ", ".join(f"{key} = ?" for key in new)
+            con.execute(f"UPDATE state SET {sets} WHERE vid = ?", (*new.values(), vid))
+            return {"vid": vid, **flags(con.execute(sql, (vid,)).fetchone())}
 
     def unsubscribe(self, channel_id):
         with self.connect() as con:

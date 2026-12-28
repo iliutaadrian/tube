@@ -18,12 +18,18 @@ INSERT INTO state (vid, liked, updated_at) VALUES ('likedOnly01', 1, 1766700300)
 """
 
 
-class Place(TubeCase):
+class StateCase(TubeCase):
     def stored_by_the_old_server(self, vid, progress, duration):
         with self.app.connect() as con:
             con.execute("INSERT INTO state (vid, progress, duration, updated_at) VALUES (?,?,?,?)",
                         (vid, progress, duration, self.now))
 
+    def row(self, vid):
+        with self.app.connect() as con:
+            return dict(con.execute("SELECT * FROM state WHERE vid = ?", (vid,)).fetchone())
+
+
+class Place(StateCase):
     def test_a_long_video_is_finished_3_minutes_before_its_end(self):
         self.assertEqual([tube.finished(at, 1200) for at in (1019, 1020, 1200)], [False, True, True])
 
@@ -70,6 +76,103 @@ class Place(TubeCase):
         self.stored_by_the_old_server("oldStarted1", 900, 1200)
         self.stored_by_the_old_server("lookedInto1", 30, 1200)
         self.assertEqual(self.shelf("continue"), ["oldStarted1"])
+
+
+class Reports(StateCase):
+    """What the player sends every few seconds."""
+
+    def test_a_video_becomes_watched_in_its_last_minutes(self):
+        self.app.set_state({"vid": "walkingFilm", "later": True})
+        self.assertEqual(self.play("walkingFilm", 1019)["watched"], False)
+        self.now += 15
+        self.play("walkingFilm", 1034)
+        self.assertEqual(self.row("walkingFilm"), {
+            "vid": "walkingFilm", "liked": 0, "later": 0, "hidden": 0, "watched_at": self.now, "progress": 1034,
+            "duration": 1200, "updated_at": self.now, "seen_at": self.now})
+
+    def test_it_stays_on_watch_later_until_then(self):
+        self.app.set_state({"vid": "walkingFilm", "later": True})
+        self.assertEqual(self.play("walkingFilm", 1019)["later"], True)
+
+    def test_the_length_of_an_earlier_report_counts(self):
+        self.play("walkingFilm", 612)
+        self.app.set_state({"vid": "walkingFilm", "progress": 1034})
+        self.assertEqual(self.row("walkingFilm")["watched_at"], self.now)
+
+    def test_a_finished_video_can_be_saved_again_while_it_runs_out(self):
+        self.play("walkingFilm", 1034)
+        self.app.set_state({"vid": "walkingFilm", "later": True})
+        self.assertIs(self.play("walkingFilm", 1049)["later"], True)
+
+    def test_a_watched_video_that_plays_again_is_watched_and_has_a_place(self):
+        self.find("walkingFilm")
+        self.play("walkingFilm", 1034)
+        self.play("walkingFilm", 61)
+        card = self.card("walkingFilm")
+        self.assertEqual((card["watched"], card["place"]), (True, 61))
+        self.assertEqual(self.shelf("continue"), [])
+
+    def test_seeing_it_to_the_end_again_takes_it_off_watch_later_again(self):
+        self.play("walkingFilm", 1034)
+        self.app.set_state({"vid": "walkingFilm", "later": True})
+        self.play("walkingFilm", 61)
+        self.now += 960
+        self.play("walkingFilm", 1034)
+        row = self.row("walkingFilm")
+        self.assertEqual((row["later"], row["watched_at"]), (0, self.now))
+
+    def test_an_old_row_without_a_mark_stays_watched_when_it_plays_again(self):
+        self.stored_by_the_old_server("oldFinished", 1100, 1200)
+        self.start()
+        seen = self.now
+        self.now += 86400
+        again = self.play("oldFinished", 61)
+        self.assertEqual((again["watched"], again["place"]), (True, 61))
+        self.assertEqual(self.row("oldFinished")["watched_at"], seen)
+
+
+class Marks(StateCase):
+    """The button "Mark watched"."""
+
+    def test_marking_forgets_the_place_and_watch_later(self):
+        self.play("walkingFilm", 612)
+        self.app.set_state({"vid": "walkingFilm", "later": True})
+        self.now += 60
+        self.app.set_state({"vid": "walkingFilm", "watched": True})
+        self.assertEqual(self.row("walkingFilm"), {
+            "vid": "walkingFilm", "liked": 0, "later": 0, "hidden": 0, "watched_at": self.now, "progress": 0,
+            "duration": 1200, "updated_at": self.now, "seen_at": self.now})
+
+    def test_marking_keeps_watch_later_when_told_to(self):
+        self.assertIs(self.app.set_state({"vid": "walkingFilm", "watched": True, "later": True})["later"], True)
+
+    def test_a_mark_with_an_empty_progress_is_made_by_hand(self):
+        self.play("walkingFilm", 612)
+        self.assertEqual(self.app.set_state({"vid": "walkingFilm", "watched": True, "progress": None})["progress"], 0)
+
+    def test_taking_the_mark_back_leaves_a_video_that_was_never_opened(self):
+        self.play("walkingFilm", 1034)
+        self.app.set_state({"vid": "walkingFilm", "later": True})
+        after = self.app.set_state({"vid": "walkingFilm", "watched": False})
+        self.assertEqual((after["watched"], after["progress"], after["later"]), (False, 0, True))
+
+    def test_the_mark_goes_and_the_place_comes_back(self):
+        self.play("walkingFilm", 612)
+        self.app.set_state({"vid": "walkingFilm", "watched": True})
+        after = self.app.set_state({"vid": "walkingFilm", "watched": False, "progress": 612, "later": True})
+        self.assertEqual((after["watched"], after["place"], after["later"]), (False, 612, True))
+
+    def test_a_mark_with_progress_is_stored_as_it_comes(self):
+        self.app.set_state({"vid": "fourHours01", "later": True})
+        after = self.app.set_state({"vid": "fourHours01", "watched": True, "progress": 12960, "duration": 14400})
+        self.assertEqual((after["watched"], after["progress"], after["place"], after["later"]),
+                         (True, 12960, 12960, True))
+
+    def test_the_answer_has_the_flags_of_the_card(self):
+        self.find("walkingFilm")
+        answer, card = self.play("walkingFilm", 612), self.card("walkingFilm")
+        self.assertEqual(answer, {key: card[key] for key in (
+            "vid", "liked", "later", "hidden", "watched", "place", "progress", "seen_duration", "seen_at")})
 
 
 class SeenAt(TubeCase):
