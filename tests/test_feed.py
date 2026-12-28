@@ -36,10 +36,10 @@ class Feed(unittest.TestCase):
 
     def describe(self, vid):
         self.asked.append(vid)
-        return {"description": "from yt-dlp", "upload_date": "20240229", "timestamp": 1709200800, "view_count": 7}
+        return {"description": "from yt-dlp", "upload_date": "20240229", "view_count": 7}
 
     def upload(self, vid):
-        self.listed.append({"vid": vid, "title": "Dovetail jig, part " + vid, "duration": 754, "published": 1766880000})
+        self.listed.append({"vid": vid, "title": "Dovetail jig, part " + vid, "duration": 754})
 
     def stored(self):
         with self.app.connect() as con:
