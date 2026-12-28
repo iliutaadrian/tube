@@ -1,7 +1,7 @@
 {
   "name": "Tube",
   "short_name": "Tube",
-  "description": "My subscriptions and Hacker News picks, without the rest of YouTube.",
+  "description": "My channels and what I search for, without the rest of YouTube.",
   "id": "/",
   "start_url": "/",
   "scope": "/",
@@ -15,7 +15,7 @@
     { "src": "icon-maskable.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
   ],
   "shortcuts": [
-    { "name": "Subscriptions", "url": "/#/subs" },
+    { "name": "Channels", "url": "/#/subs" },
     { "name": "Watch later", "url": "/#/later" }
   ]
 }

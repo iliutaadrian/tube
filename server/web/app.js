@@ -1,404 +1,753 @@
-// Tube web app. Vanilla JS, no build step. Hash routes, state lives on the server.
-(() => {
-  "use strict";
-  const view = document.getElementById("view");
-  const searchBox = document.getElementById("q");
-  const TOKEN_KEY = "tube.token";
-  let player = null;       // active YouTube player, if any
-  let ticker = null;       // progress reporting interval
-  let renderId = 0;        // guards against a slow page landing after a newer one
+// Tube web app. Plain JS, no build step. Hash routes, state lives on the server.
+// Every visit is a page object with its own root element. A page writes only into its own root and draws its videos
+// whole from its data: a late answer never lands on a newer page, and Back shows the very same page again.
+import { ago, calm, chapters, clock, count, dayGroup, esc, linkify, many, mins, seenOn, uploadDate, videoIn } from "./text.js";
 
-  // ---------- helpers ----------
-  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-  const token = () => { try { return localStorage.getItem(TOKEN_KEY) || ""; } catch { return ""; } };
+const view = document.getElementById("view");
+const nav = document.getElementById("nav");
+const searchBox = document.getElementById("q");
+const recentBox = document.getElementById("recent");
+const veil = document.getElementById("veil");
+const noteBox = document.getElementById("note");
+const TOKEN_KEY = "tube.token";
 
-  async function api(path, opts = {}) {
-    const res = await fetch("/api/" + path, {
-      method: opts.method || "GET",
-      headers: { Authorization: "Bearer " + token(), ...(opts.body ? { "Content-Type": "application/json" } : {}) },
-      body: opts.body ? JSON.stringify(opts.body) : undefined,
+const icon = (name) => `<svg class="icon" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+const waitHtml = (words) => `<p class="wait" role="status">${words}</p>`;
+const headHtml = (title, button = "") => `<div class="head"><h1>${esc(title)}</h1>${button}</div>`;
+const facts = (...parts) => parts.filter(Boolean).join(" · ");
+
+// ---------- the server ----------
+const token = () => { try { return localStorage.getItem(TOKEN_KEY) || ""; } catch { return ""; } };
+
+async function api(path, { method = "GET", body } = {}) {
+  let res, data;
+  try {
+    res = await fetch("/api/" + path, {
+      method,
+      headers: { Authorization: "Bearer " + token(), ...(body && { "Content-Type": "application/json" }) },
+      body: body && JSON.stringify(body),
     });
-    if (res.status === 401) { askToken(); throw new Error("Token required"); }
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || "Request failed (" + res.status + ")");
-    return data;
-  }
+    data = await res.json();
+  } catch { /* no answer, or the proxy's instead of Tube's */ }
+  if (res?.ok && data) return data;
+  if (res?.status === 401) askToken();
+  const reason = data?.error || (navigator.onLine ? "The home server is not answering." : "No connection on this device.");
+  throw Object.assign(new Error(reason), { status: res?.status });
+}
 
-  function askToken() {
-    stopPlayer();
-    view.innerHTML = `<h1>Token</h1><p class="sub">Paste the app token from tube.json. It is stored only in this browser.</p>
-      <form class="inline" id="tokenForm"><input type="password" id="tokenInput" placeholder="App token" autocomplete="off" aria-label="App token">
-      <button class="btn">Save</button></form>`;
-    document.getElementById("tokenForm").addEventListener("submit", (e) => {
-      e.preventDefault();
-      try { localStorage.setItem(TOKEN_KEY, document.getElementById("tokenInput").value.trim()); } catch { /* private mode */ }
-      route();
-    });
-  }
+function askToken() {
+  if (document.getElementById("tokenForm")) return;  // more requests are refused, and what M types in it must stay
+  shown.leave?.();
+  view.innerHTML = `<div class="narrow">${headHtml("Token")}
+    <p class="meta">Paste the app token from tube.json. It is stored only in this browser.</p>
+    ${token() ? '<p class="error" role="alert">That token was not accepted.</p>' : ""}
+    <form class="add" id="tokenForm" style="margin-top:12px"><input type="password" required pattern="[ -~]+" title="Letters, digits and signs without accents"
+      placeholder="App token" autocomplete="off" aria-label="App token"><button class="btn">Save</button></form></div>`;
+  document.getElementById("tokenForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    try { localStorage.setItem(TOKEN_KEY, e.target.querySelector("input").value.trim()); } catch { /* private mode */ }
+    visit();
+  });
+}
 
-  function clock(sec) {
-    if (!sec) return "";
-    sec = Math.round(sec);
-    const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
-    return (h ? h + ":" + String(m).padStart(2, "0") : m) + ":" + String(s).padStart(2, "0");
-  }
+// ---------- the note ----------
+let noteTimer;
 
-  function ago(ts) {
-    if (!ts) return "";
-    const d = (Date.now() / 1000 - ts) / 86400;
-    if (d < 1 / 24) { const m = Math.round(d * 1440); return m < 1 ? "just now" : m + (m === 1 ? " minute ago" : " minutes ago"); }
-    if (d < 1) { const h = Math.round(d * 24); return h + (h === 1 ? " hour ago" : " hours ago"); }
-    const steps = [[1, "day"], [7, "week"], [30.4, "month"], [365, "year"]];
-    let out = "";
-    for (const [size, name] of steps) if (d >= size) { const n = Math.floor(d / size); out = n + " " + name + (n === 1 ? "" : "s") + " ago"; }
-    return out;
-  }
+function note(words, button, act) {
+  clearTimeout(noteTimer);
+  noteTimer = setTimeout(() => noteBox.replaceChildren(), 8000);
+  noteBox.innerHTML = `<span class="grow">${esc(words)}</span>${button ? `<button>${button}</button>` : ""}`;
+  noteBox.querySelector("button")?.addEventListener("click", () => { noteBox.replaceChildren(); act(); });
+}
+const fail = (err) => { if (err.status !== 401) note(err.message); };
 
-  const count = (n) => n >= 1e6 ? (n / 1e6).toFixed(1).replace(/\.0$/, "") + "M" : n >= 1e3 ? Math.round(n / 1e3) + "K" : String(n);
+// ---------- which page is on the screen ----------
+const ROUTES = {
+  home: { draw: homePage, tab: "home", kept: true },
+  subs: { draw: (page) => followedPage(page, CHANNELS), tab: "subs", kept: true },
+  foryou: { draw: (page) => followedPage(page, INTERESTS), tab: "foryou", kept: true },
+  later: { draw: laterPage, tab: "later", kept: true },
+  history: { draw: historyPage, tab: "history", kept: true },
+  search: { draw: searchPage, tab: "search", kept: true },
+  watch: { draw: watchPage },
+  channels: { draw: (page) => editPage(page, CHANNELS), tab: "subs" },
+  interests: { draw: (page) => editPage(page, INTERESTS), tab: "foryou" },
+};
+const kept = new Map();  // the 12 newest lists, by the key of their history entry
+let shown;               // the page on the screen
 
-  function cardHtml(v) {
-    const length = v.duration || v.seen_duration;
-    const pct = !v.watched && v.progress && length ? Math.min(100, (v.progress / length) * 100) : 0;
-    const meta = v.source === "sub"
-      ? `<a href="#/subs/${esc(v.channel_id)}">${esc(v.channel)}</a>${v.published ? " · " + ago(v.published) : ""}`
-      : `${esc(v.channel)}${v.views != null ? " · " + count(v.views) + " views" : ""}`;
-    return `<article class="card${v.watched ? " watched" : ""}" data-vid="${esc(v.vid)}">
-      <a class="thumb" href="#/watch/${esc(v.vid)}" aria-label="${esc(v.title)}">
-        <img loading="lazy" alt="" src="https://i.ytimg.com/vi/${esc(v.vid)}/mqdefault.jpg">
-        ${v.watched ? '<span class="badge seen">Watched</span>' : ""}
-        ${v.duration ? `<span class="badge">${clock(v.duration)}</span>` : ""}
-        ${pct ? `<span class="bar" style="width:${pct.toFixed(0)}%"></span>` : ""}
-      </a>
-      <button class="save${v.later ? " on" : ""}" data-later="${v.later ? 1 : 0}" title="Watch later" aria-label="Watch later" aria-pressed="${!!v.later}">${v.later ? "✓" : "+"}</button>
-      <div><h3><a href="#/watch/${esc(v.vid)}">${esc(v.title)}</a></h3>
-        <div class="meta">${meta}</div></div>
-    </article>`;
+const here = () => location.hash || "#/";
+
+// A page for the open history entry, not loaded yet.
+function newPage() {
+  const [path, query] = here().replace(/^#\/?/, "").split("?");
+  let section, args = [];
+  try { [section = "home", ...args] = path.split("/").filter(Boolean).map(decodeURIComponent); } catch { /* no such page */ }
+  return {
+    ...history.state, args, route: Object.hasOwn(ROUTES, section) ? ROUTES[section] : { draw: missingPage },
+    q: section === "watch" ? history.state.q : (new URLSearchParams(query).get("q") || "").trim(),
+    root: document.createElement("div"), name: "Home", title: "Tube", y: 0, videos: [],
+  };
+}
+
+function entitle(page, name, title = name) {
+  page.name = name;
+  page.title = title + " · Tube";
+  if (page === shown) document.title = page.title;
+}
+
+// What a new history entry remembers: the words in the search box, and the list M came from with the steps back to it.
+function cameFrom(left) {
+  if (left?.route.kept) return { q: left.q, list: left.name, steps: 1 };
+  if (left?.list) return { q: left.q, list: left.list, steps: left.steps + 1 };
+  return { q: "" };
+}
+
+function visit() {
+  const left = shown;
+  if (left) { left.y = scrollY; left.leave?.(); }
+  closeRecent();
+  // A random key, because a counter starts again after a reload while the older entries keep theirs.
+  if (!history.state) history.replaceState({ key: Math.random(), ...cameFrom(left) }, "");
+  const old = kept.get(history.state.key), page = old || newPage();
+  keep(page);
+  show(page);
+  if (!old) load(page);
+  else if (page.route === ROUTES.home) refresh(page);
+}
+
+// Opens the address. The one that is already open loads fresh, from the top.
+function go(hash) {
+  if (hash !== here()) { location.hash = hash; return; }
+  kept.delete(shown.key);
+  visit();
+}
+
+function keep(page) {
+  if (!page.route.kept) return;
+  kept.delete(page.key);
+  kept.set(page.key, page);
+  if (kept.size > 12) kept.delete(kept.keys().next().value);
+}
+
+function show(page) {
+  shown = page;
+  view.replaceChildren(page.root);
+  document.title = page.title;
+  searchBox.value = page.q;
+  nav.dataset.on = page.route.tab || "";
+  for (const item of nav.children) item.ariaCurrent = item.dataset.nav === page.route.tab ? "page" : null;
+  scrollTo(0, page.y);
+}
+
+async function load(page) {
+  page.root.innerHTML = waitHtml("Loading…");
+  try {
+    await writes;
+    await page.route.draw(page);
+  } catch (err) {
+    if (kept.get(page.key) === page) kept.delete(page.key);  // Back to it tries again
+    page.root.innerHTML = `<div class="empty"><p class="error" role="alert">${esc(err.message)}</p><button class="btn" data-again>Try again</button></div>`;
   }
-  const gridHtml = (videos) => `<div class="grid">${videos.map(cardHtml).join("")}</div>`;
-  // A grid that grows only when asked: one "Show more" button, no infinite scroll.
-  async function pagedGrid(holder, load, emptyText) {
-    const mine = renderId;
-    holder.innerHTML = `<div class="grid"></div>`;
-    const grid = holder.firstElementChild;
-    async function next(offset) {
-      const data = await load(offset);
-      if (mine !== renderId) return data;
-      holder.querySelector(".more")?.remove();
-      if (!data.videos.length && !offset) { holder.innerHTML = `<p class="empty">${esc(emptyText)}</p>`; return data; }
-      grid.insertAdjacentHTML("beforeend", data.videos.map(cardHtml).join(""));
-      if (data.next != null) {
-        const btn = document.createElement("button");
-        btn.className = "btn more";
-        btn.textContent = "Show more";
-        btn.addEventListener("click", () => { btn.disabled = true; next(data.next).catch(fail); });
-        holder.appendChild(btn);
-      }
-      return data;
+}
+
+// Draws the page again where nobody sees it, and swaps once that is complete, still wanted and different.
+async function refresh(page) {
+  const fresh = newPage(), before = writes;
+  try {
+    await before;
+    await fresh.route.draw(fresh);
+  } catch (err) {
+    if (page === shown) fail(err);
+    return;
+  }
+  if (page !== shown || before !== writes || fresh.root.innerHTML === page.root.innerHTML) return;
+  shown = fresh;
+  keep(fresh);
+  swap(view, fresh.root);
+  document.title = fresh.title;
+}
+
+// Puts `next` into the element. Loaded pictures move along, or they would blink, and the keyboard keeps its place.
+function swap(el, next) {
+  const reached = ":is(a, button, input, summary):not([tabindex])";
+  const loaded = new Map([...el.querySelectorAll("img")].map((img) => [img.src, img]));
+  for (const img of next.querySelectorAll("img")) {
+    const same = loaded.get(img.src);
+    if (loaded.delete(img.src)) img.replaceWith(same);
+  }
+  const at = [...el.querySelectorAll(reached)].indexOf(el.querySelector(":focus-visible"));
+  el.replaceChildren(next);
+  el.querySelectorAll(reached)[at]?.focus({ preventScroll: true });
+}
+
+// Draws the html in the element. Nothing happens when it is there already, so a press that is under way is not lost.
+function fill(el, html) {
+  if (el.drawn === html) return;
+  el.drawn = html;
+  const next = document.createElement("template");
+  next.innerHTML = html;
+  swap(el, next.content);
+}
+
+function missingPage(page) {
+  entitle(page, "Page not found");
+  page.root.innerHTML = '<div class="empty">Page not found.<br><a class="btn" href="#/">Go to Home</a></div>';
+}
+
+// ---------- what M does with a video ----------
+let writes = Promise.resolve();  // one after the other, in the order they were made
+
+// Stores the change, then every page that shows the video draws the new state, also the ones Back leads to.
+function setState(vid, change) {
+  const write = writes.then(() => api("state", { method: "POST", body: { vid, ...change } })).then((now) => {
+    delete now.seen_at;  // a card in History stays under its day until the list is loaded again
+    for (const page of new Set([shown, ...kept.values()])) {
+      const same = page.videos.filter((v) => v.vid === vid);
+      same.forEach((v) => Object.assign(v, now));
+      if (same.length) page.draw();
     }
-    return next(0);
-  }
+  });
+  // One that hangs must not hold up the next, nor the pages that wait for it.
+  writes = Promise.race([write.catch(() => {}), new Promise((done) => setTimeout(done, 5000))]);
+  return write;
+}
 
-  function fail(err) {
-    if (err.message === "Token required") return;
-    view.insertAdjacentHTML("afterbegin", `<p class="error" role="alert">${esc(err.message)}</p>`);
-  }
+// ---------- cards ----------
+// A card is drawn by the kind of list it stands in. These kinds hold a video by its state, so a card can leave while
+// the list is on the screen. `off` is what the × on it sends, `back` what Undo sends.
+const STARTED = {
+  holds: (v) => v.place > 0 && !v.watched && !v.hidden,
+  x: "Remove from Continue watching", off: { hidden: true }, back: { hidden: false },
+};
+const BY_STATE = {
+  continue: STARTED,
+  unfinished: STARTED,
+  later: { holds: (v) => v.later, x: "Remove from Watch later", off: { later: false }, back: { later: true } },
+  liked: { holds: (v) => v.liked },
+};
+const held = (videos, kind) => BY_STATE[kind] ? videos.filter(BY_STATE[kind].holds) : videos;
+const byDay = (kind) => kind === "history" || kind === "unfinished";
 
-  // ---------- pages ----------
-  async function home() {
-    const { shelves } = await api("home");
-    if (!shelves.length) return `<p class="empty">Nothing here yet. Add channels and <a href="#/interests">interests</a>, then try again in a minute.</p>`;
-    return shelves.map((s) => `<section class="shelf"><div class="shelf-head"><h2>${esc(s.title)}</h2>
-      ${s.link ? `<a href="${esc(s.link)}">See all</a>` : ""}</div>${gridHtml(s.videos)}</section>`).join("");
-  }
+const picture = (vid) => `https://i.ytimg.com/vi/${esc(vid)}/hqdefault.jpg`;
+const lengthOf = (v) => v.seen_duration || v.duration;
+const channelHtml = (v) => v.channel_id ? `<a href="#/subs/${esc(v.channel_id)}">${esc(v.channel)}</a>` : esc(v.channel);
 
-  async function subs(channel) {
-    const { channels } = await api("channels");
-    view.innerHTML = `<h1>Subscriptions</h1><p class="sub">Newest first. No Shorts, nothing you did not subscribe to.</p>
-      <div class="chips"><a class="chip${channel ? "" : " on"}" href="#/subs">All</a>${channels.map((c) =>
-        `<a class="chip${c.id === channel ? " on" : ""}" href="#/subs/${esc(c.id)}">${esc(c.name)}</a>`).join("")}</div><div id="list"></div>`;
-    await pagedGrid(document.getElementById("list"),
-      (offset) => api("subs?offset=" + offset + (channel ? "&channel=" + encodeURIComponent(channel) : "")),
-      channels.length ? "No videos yet. The first load of a channel can take a minute." : "No channels yet. Add some under Channels.");
-  }
+function badgeHtml(v) {
+  const length = lengthOf(v);
+  if (v.watched) return `<span class="badge done">${icon("check")}Watched</span>`;
+  if (!length) return "";
+  if (!v.place) return `<span class="badge">${mins(length)}</span>`;
+  return `<span class="bar"><i style="width:${Math.round(v.place / length * 100)}%"></i></span><span class="badge">${mins(length - v.place)} left</span>`;
+}
 
-  async function forYou(interest) {
-    const { interests } = await api("interests");
-    view.innerHTML = `<h1>For you</h1><p class="sub">YouTube's search results for your interests, taken in turns. Watched videos drop out.</p>
-      <div class="chips"><a class="chip${interest ? "" : " on"}" href="#/foryou">All</a>${interests.map((i) =>
-        `<a class="chip${String(i.id) === interest ? " on" : ""}" href="#/foryou/${i.id}">${esc(i.name)}</a>`).join("")}
-        <a class="chip" href="#/interests">Edit interests</a></div><div id="list"></div>`;
-    await pagedGrid(document.getElementById("list"),
-      (offset) => api("foryou?offset=" + offset + (interest ? "&interest=" + encodeURIComponent(interest) : "")),
-      interests.length ? "Nothing new. Results are refreshed once a day." : "No interests yet. Add some under Interests.");
-  }
+function cardHtml(v, kind) {
+  const link = "#/watch/" + esc(v.vid), x = BY_STATE[kind]?.x;
+  const channel = kind !== "channel" && kind !== "more" && channelHtml(v);
+  const line = byDay(kind) ? seenOn(v.seen_at)
+    : v.place && !v.watched ? ""
+    : facts(ago(v.published), kind === "youtube" && v.views !== null && many(count(v.views), "view"));
+  return `<article class="card${v.watched ? " watched" : ""}" data-vid="${esc(v.vid)}">
+    <a class="thumb" href="${link}" tabindex="-1" aria-hidden="true"><img loading="lazy" alt="" src="${picture(v.vid)}">${badgeHtml(v)}</a>
+    <div class="words"><h3><a href="${link}">${esc(calm(v.title))}</a></h3>
+      ${channel ? `<div class="meta">${channel}</div>` : ""}${line ? `<div class="meta">${line}</div>` : ""}</div>
+    ${x ? `<button class="x" data-off="${kind}" aria-label="${x}" title="${x}">${icon("close")}</button>`
+      : `<button class="save" data-later aria-pressed="${v.later}" aria-label="Watch later" title="Watch later">${icon(v.later ? "check" : "plus")}</button>`}
+  </article>`;
+}
 
-  async function interestsPage() {
-    const { interests } = await api("interests");
-    view.innerHTML = `<h1>Interests</h1><p class="sub">What you are into right now. Each one is searched on YouTube once a day and feeds “For you”.</p>
-      <form class="inline" id="addForm"><input id="addInput" placeholder="e.g. woodworking jigs" maxlength="60" autocomplete="off" aria-label="Interest to add">
-      <button class="btn" id="addBtn">Add</button></form>
-      <div class="box rows">${interests.map((i) => `<div class="row"><div class="grow"><a href="#/foryou/${i.id}"><strong>${esc(i.name)}</strong></a>
-        <div class="meta">${i.videos} videos${i.refreshed_at ? " · searched " + ago(i.refreshed_at) : " · first search pending"}${
-          i.error ? ` · <span class="error">${esc(i.error)}</span>` : ""}</div></div>
-        <button class="btn danger" data-remove="${i.id}" data-name="${esc(i.name)}">Remove</button></div>`).join("") || '<p class="empty">No interests yet.</p>'}</div>`;
-    document.getElementById("addForm").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const btn = document.getElementById("addBtn");
-      btn.disabled = true; btn.textContent = "Searching YouTube…";
-      try { await api("interests", { method: "POST", body: { name: document.getElementById("addInput").value } }); route(); }
-      catch (err) { btn.disabled = false; btn.textContent = "Add"; fail(err); }
-    });
-    view.querySelectorAll("[data-remove]").forEach((btn) => btn.addEventListener("click", async () => {
-      if (!confirm("Remove the interest “" + btn.dataset.name + "”?")) return;
-      try { await api("interests/" + encodeURIComponent(btn.dataset.remove), { method: "DELETE" }); route(); } catch (err) { fail(err); }
-    }));
-  }
+const gridHtml = (videos, kind) => `<div class="grid">${videos.map((v) => cardHtml(v, kind)).join("")}</div>`;
+const sectionHtml = (title, body, link) => `<section class="shelf"><div class="shelf-head"><h2>${esc(title)}</h2>${
+  link ? `<a href="${esc(link)}">See all</a>` : ""}</div>${body}</section>`;
 
-  async function list(kind, title, empty) {
-    view.innerHTML = `<h1>${esc(title)}</h1><div id="list"></div>`;
-    await pagedGrid(document.getElementById("list"), (offset) => api("list?kind=" + kind + "&offset=" + offset), empty);
-  }
+// A heading with its videos, or nothing at all without one.
+function shelfHtml(title, videos, kind, link) {
+  const cards = held(videos, kind);
+  return cards.length ? sectionHtml(title, gridHtml(cards, kind), link) : "";
+}
 
-  async function search(params) {
-    const q = params.get("q") || "";
-    searchBox.value = q;
-    const data = await api("search?q=" + encodeURIComponent(q));
-    const part = (title, videos) => videos.length ? `<section class="shelf"><div class="shelf-head"><h2>${title}</h2></div>${gridHtml(videos)}</section>` : "";
-    return `<h1>Search</h1><p class="sub">Results for “${esc(q)}”</p>${data.error ? `<p class="error" role="alert">YouTube search failed: ${esc(data.error)}</p>` : ""}` +
-      (part("Your channels", data.subs) + part("YouTube", data.youtube) || `<p class="empty">No matches.</p>`);
-  }
+view.addEventListener("click", (e) => {
+  if (e.target.closest("[data-again]")) go(here());
+  const button = e.target.closest("[data-later], [data-off]");
+  if (!button) return;
+  const { vid } = button.closest(".card").dataset, list = BY_STATE[button.dataset.off];
+  if (list) setState(vid, list.off).then(() => note("Removed", "Undo", () => setState(vid, list.back).catch(fail)), fail);
+  else setState(vid, { later: button.ariaPressed !== "true" }).catch(fail);
+});
 
-  async function channelsPage() {
-    const { channels } = await api("channels");
-    view.innerHTML = `<h1>Channels</h1><p class="sub">Your subscriptions. New uploads are checked every hour.</p>
-      <form class="inline" id="addForm"><input id="addInput" placeholder="Channel URL, @handle or UC… id" autocomplete="off" aria-label="Channel to add">
-      <button class="btn" id="addBtn">Subscribe</button></form>
-      <div class="box rows">${channels.map((c) => `<div class="row"><div class="grow"><a href="#/subs/${esc(c.id)}"><strong>${esc(c.name)}</strong></a>
-        <div class="meta">${c.videos} videos${c.refreshed_at ? " · checked " + ago(c.refreshed_at) : " · first load pending"}${
-          c.error ? ` · <span class="error">${esc(c.error)}</span>` : ""}</div></div>
-        <button class="btn danger" data-remove="${esc(c.id)}" data-name="${esc(c.name)}">Remove</button></div>`).join("") || '<p class="empty">No channels yet.</p>'}</div>`;
-    document.getElementById("addForm").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const btn = document.getElementById("addBtn");
-      btn.disabled = true; btn.textContent = "Reading channel…";
-      try { await api("channels", { method: "POST", body: { url: document.getElementById("addInput").value } }); route(); }
-      catch (err) { btn.disabled = false; btn.textContent = "Subscribe"; fail(err); }
-    });
-    view.querySelectorAll("[data-remove]").forEach((btn) => btn.addEventListener("click", async () => {
-      if (!confirm("Unsubscribe from " + btn.dataset.name + "?")) return;
-      try { await api("channels/" + encodeURIComponent(btn.dataset.remove), { method: "DELETE" }); route(); } catch (err) { fail(err); }
-    }));
-  }
+// ---------- lists ----------
+async function homePage(page) {
+  const { shelves } = await api("home");
+  page.videos = shelves.flatMap((s) => s.videos);
+  page.draw = () => fill(page.root, '<h1 class="sr">Home</h1>' + (shelves.map((s) => shelfHtml(s.title, s.videos, s.id, s.link)).join("")
+    || '<div class="empty">Nothing here yet.<br><a class="btn" href="#/channels">Edit channels</a> <a class="btn" href="#/interests">Edit interests</a></div>'));
+  page.draw();
+}
 
-  async function watch(vid) {
-    const mine = renderId;
-    const data = await api("video/" + encodeURIComponent(vid));
-    if (mine !== renderId) return;
-    const v = data.video;
-    const start = !v.watched && v.progress > 30 ? Math.floor(v.progress) : 0;
+// The videos of a list, below its head. It grows only when asked: one "Show more" button, no endless scroll.
+function drawList(page, head, { path, kind, empty }, { videos, next }) {
+  let more = "Show more";
+  page.root.innerHTML = head + "<div></div>";
+  page.videos = videos;
+  page.draw = () => {
+    const cards = held(page.videos, kind);
+    const grids = !byDay(kind) ? gridHtml(cards, kind)
+      : [...Map.groupBy(cards, (v) => dayGroup(v.seen_at))].map(([day, some]) => `<h2 class="day">${day}</h2>${gridHtml(some, kind)}`).join("");
+    fill(page.root.lastChild, next === null
+      ? (cards.length ? grids : `<p class="empty">${empty}</p>`)
+      : `${grids}<button class="btn more"${more === "Loading…" ? " disabled" : ""}>${more}</button>`);
+  };
+  page.root.addEventListener("click", async (e) => {
+    if (!e.target.closest(".more")) return;
+    more = "Loading…";
+    page.draw();
+    const gone = page.videos.length - held(page.videos, kind).length;  // the server's list is shorter by these
+    try {
+      const data = await api(`${path}&offset=${next - gone}`);
+      const have = new Set(page.videos.map((v) => v.vid));  // a video played since moves the list on, so one can come again
+      page.videos = [...page.videos, ...data.videos.filter((v) => !have.has(v.vid))];
+      next = data.next === null ? null : data.next + gone;
+      more = "Show more";
+    } catch {
+      more = "Could not load. Try again";
+    }
+    page.draw();
+  });
+  page.draw();
+}
+
+const chipHtml = (link, name, on) => `<a class="chip" href="${esc(link)}"${on ? ' aria-current="page"' : ""}>${esc(name)}</a>`;
+
+async function laterPage(page) {
+  entitle(page, "Watch later");
+  const list = { path: "list?kind=later", kind: "later", empty: "Nothing saved. “Watch later” on a video puts it here." };
+  drawList(page, headHtml("Watch later"), list, await api(list.path));
+}
+
+const HISTORY = {
+  history: { chip: "All", name: "History", link: "#/history", empty: "Nothing watched. Every video you play comes here." },
+  unfinished: { chip: "Unfinished", name: "Unfinished", link: "#/history/unfinished", empty: "Nothing unfinished. A video you stop half way comes here." },
+  liked: { chip: "Liked", name: "Liked", link: "#/history/liked", empty: "Nothing liked. “Like” is under “More” on a video." },
+};
+
+async function historyPage(page) {
+  const [kind = "history"] = page.args;
+  if (!Object.hasOwn(HISTORY, kind)) return missingPage(page);
+  const { name, empty } = HISTORY[kind], list = { path: "list?kind=" + kind, kind, empty };
+  entitle(page, name);
+  const chips = Object.values(HISTORY).map((h) => chipHtml(h.link, h.chip, h.name === name)).join("");
+  drawList(page, `${headHtml("History")}<div class="chips">${chips}</div>`, list, await api(list.path));
+}
+
+// ---------- channels and interests ----------
+const CHANNELS = {
+  api: "channels", one: "channel", title: "Channels", link: "#/subs", path: "subs?channel=", choose: "Choose a channel",
+  none: "No channels yet. “Edit channels” adds them.", empty: "No videos yet. The first load of a channel can take a minute.",
+  field: "url", label: "Channel to add", hint: "Address or @name of a channel", busy: "Reading channel…", checked: "checked",
+  ask: (name) => `Remove ${name}? What you watched stays in History.`,
+};
+const INTERESTS = {
+  api: "interests", one: "interest", title: "For you", link: "#/foryou", path: "foryou?interest=",
+  none: "No interests yet. “Edit interests” adds them.", empty: "Nothing new. YouTube is searched again once a day.",
+  field: "name", label: "Interest to add", hint: "e.g. woodworking jigs", busy: "Searching YouTube…", checked: "searched",
+  ask: (name) => `Remove “${name}”?`,
+};
+
+// The videos of all that M follows, or of the one in the address.
+async function followedPage(page, group) {
+  const [id = ""] = page.args, path = group.path + encodeURIComponent(id);
+  entitle(page, group.title);
+  const [{ [group.api]: all }, first] = await Promise.all([api(group.api), api(path)]);
+  const one = all.find((g) => String(g.id) === id);
+  if (id && !one) return missingPage(page);
+  if (one) entitle(page, one.name);
+  const chips = all.length < 2 ? "" : `${group.choose
+    ? `<button class="btn choose" aria-expanded="false" aria-controls="chips">${group.choose}${icon("down")}</button>` : ""}
+    <div class="chips" id="chips">${chipHtml(group.link, "All", !id)}${all.map((g) => chipHtml(`${group.link}/${g.id}`, g.name, g === one)).join("")}</div>`;
+  const head = headHtml(page.name, `<a class="btn" href="#/${group.api}">${icon("edit")}Edit ${group.api}</a>`) + chips;
+  drawList(page, head, { path, kind: one && group === CHANNELS ? "channel" : group.api, empty: all.length ? group.empty : group.none }, first);
+  page.root.querySelector(".choose")?.addEventListener("click", ({ currentTarget: button }) => {
+    button.ariaExpanded = button.ariaExpanded !== "true";
+  });
+}
+
+async function editPage(page, group) {
+  entitle(page, "Edit " + group.api);
+  const { [group.api]: all } = await api(group.api);
+  const checked = ago(Math.min(...all.map((g) => g.refreshed_at)));
+  page.root.innerHTML = `<div class="narrow">${headHtml(page.name)}
+    <form class="add"><input placeholder="${group.hint}" aria-label="${group.label}" autocomplete="off"><button class="btn">Add</button></form>
+    ${all.length ? `<p class="meta" style="margin-bottom:12px">${many(all.length, group.one)}${checked && `, ${group.checked} ${checked}`}</p>
+    <div class="rows">${all.map((g) => `<div class="row"><a class="grow" href="${group.link}/${esc(g.id)}"><strong>${esc(g.name)}</strong>
+      <span class="meta">${many(g.videos, "video")}</span>${g.error ? `<span class="meta error">${esc(g.error)}</span>` : ""}</a>
+      <button class="btn remove" data-id="${esc(g.id)}">Remove</button></div>`).join("")}</div>`
+      : `<p class="empty">No ${group.api} yet.</p>`}</div>`;
+
+  const changed = () => {
+    // Back would show these with the old names.
+    for (const [key, list] of kept) if (list.route.tab === page.route.tab && list !== shown) kept.delete(key);
+    if (page === shown) refresh(page);
+  };
+  page.root.querySelector("form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const [input, button] = e.target.children;
+    button.disabled = true;
+    button.textContent = group.busy;
+    try {
+      const added = await api(group.api, { method: "POST", body: { [group.field]: input.value } });
+      note(`${added.name} added${added.videos ? ", " + many(added.videos, "video") : ""}`);
+      changed();
+    } catch (err) { fail(err); }
+    button.disabled = false;
+    button.textContent = "Add";
+  });
+  page.root.addEventListener("click", async (e) => {
+    const { id } = e.target.closest(".remove")?.dataset || {};
+    if (!id || !confirm(group.ask(all.find((g) => String(g.id) === id).name))) return;
+    try { await api(`${group.api}/${encodeURIComponent(id)}`, { method: "DELETE" }); changed(); } catch (err) { fail(err); }
+  });
+}
+
+// ---------- search ----------
+async function searchPage(page) {
+  const { q } = page, query = "q=" + encodeURIComponent(q);
+  if (!q) return missingPage(page);
+  entitle(page, `“${q}”`, `“${q}” · Search`);
+  // M's own channels answer at once, YouTube after seconds. Asked together, drawn as they come.
+  const asked = api("search?" + query).then(
+    ({ youtube, error }) => ({ youtube, problem: error && "YouTube did not answer this search.", said: error }),
+    (err) => ({ youtube: [], problem: err.message }));
+  const { subs } = await api("search?in=channels&" + query);
+  let answer = null, all = false;
+  page.videos = subs;
+  page.root.innerHTML = `<h1 class="sr">Results for ${esc(q)}</h1><div></div><div></div>`;
+  const youtubeHtml = (above) => {
+    if (!answer) return sectionHtml("YouTube", waitHtml("Searching YouTube, a few seconds…"));
+    if (answer.problem) return sectionHtml("YouTube", `<p class="error" role="alert">${esc(answer.problem)}</p>
+      <p style="margin:12px 0"><button class="btn" data-again>${icon("again")}Search again</button></p>
+      ${answer.said ? `<details class="narrow"><summary>What YouTube said</summary><div class="text"><p class="meta">${esc(answer.said)}</p></div></details>` : ""}`);
+    if (!subs.length && !answer.youtube.length) return `<p class="empty">No matches for “${esc(q)}”.</p>`;
+    return shelfHtml("YouTube", answer.youtube.filter((v) => !above.includes(v.vid)), "youtube");
+  };
+  page.draw = () => {
+    const own = all ? subs : subs.slice(0, 4);
+    fill(page.root.children[1], shelfHtml("Your channels", own, "own")
+      + (own.length < subs.length ? `<button class="btn more" style="margin:-12px auto 32px">Show all ${subs.length}</button>` : ""));
+    fill(page.root.children[2], youtubeHtml(own.map((v) => v.vid)));
+  };
+  page.root.addEventListener("click", (e) => {
+    if (e.target.closest(".more")) { all = true; page.draw(); }
+    // Words are remembered once they led somewhere, so a typing mistake never is.
+    if (e.target.closest('a[href^="#/watch/"]')) api("searches", { method: "POST", body: { q } }).then(setSearches, () => {});
+  });
+  page.draw();
+  answer = await asked;
+  page.videos = [...subs, ...answer.youtube];
+  page.draw();
+}
+
+// ---------- words searched before ----------
+let searches = [];
+let filter = null;  // the words that contain this text are shown. null: the panel is closed
+
+function drawRecent() {
+  const rows = filter === null ? [] : searches.filter((q) => q.toLowerCase().includes(filter));
+  fill(recentBox, rows.map((q) => `<div class="row">
+    <a class="grow" href="#/search?q=${encodeURIComponent(q)}">${icon("history")}<span>${esc(q)}</span></a>
+    <button type="button" class="x" data-q="${esc(q)}" aria-label="Forget “${esc(q)}”">${icon("close")}</button></div>`).join(""));
+  recentBox.hidden = veil.hidden = !rows.length;
+}
+function setSearches(answer) { searches = answer.searches; drawRecent(); }
+function setFilter(text) { filter = text; drawRecent(); }
+
+// The field gives up the focus as well, so the next tap on it opens the panel again.
+function closeRecent() { searchBox.blur(); setFilter(null); }
+
+function startSearch() { searchBox.focus(); searchBox.select(); }
+
+searchBox.addEventListener("focus", () => { setFilter(""); api("searches").then(setSearches, () => {}); });
+searchBox.addEventListener("input", () => setFilter(searchBox.value.trim().toLowerCase()));
+veil.addEventListener("click", closeRecent);
+nav.querySelector("[data-nav=search]").addEventListener("click", startSearch);
+recentBox.addEventListener("mousedown", (e) => e.preventDefault());  // the field keeps the focus
+recentBox.addEventListener("click", (e) => {
+  const { q } = e.target.closest(".x")?.dataset || {};
+  if (q) api("searches?q=" + encodeURIComponent(q), { method: "DELETE" }).then(setSearches, fail);
+});
+document.getElementById("search").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const words = searchBox.value.trim(), vid = videoIn(words);
+  if (words) go(vid ? "#/watch/" + vid : "#/search?q=" + encodeURIComponent(words));
+});
+
+// ---------- the video page ----------
+const DOWNLOAD = { queued: "Queued", running: "Downloading…", done: "On Plex", failed: "Try again" };
+const tileHtml = (name, words, attrs = "") => `<button class="tile" data-do="${name}" ${attrs}>${icon(name)}<span>${words}</span></button>`;
+const rowHtml = (name, words, attrs = "") => `<button class="row" data-do="${name}" ${attrs}>${icon(name)}<span class="grow">${words}</span></button>`;
+const pressed = (on) => `aria-pressed="${on}"`;
+
+async function watchPage(page) {
+  const [vid] = page.args;
+  if (!vid) return missingPage(page);
+  const { video: v, more, related, download } = await api("video/" + encodeURIComponent(vid));
+  if (page !== shown) return;
+  const title = calm(v.title), onYouTube = `href="https://www.youtube.com/watch?v=${esc(vid)}" target="_blank" rel="noopener"`;
+  const part = (css) => page.root.querySelector(css);
+  let stopped = v.place;  // the place line says where M was, it does not count along
+  let before = null;      // the state a mark by hand replaced. As long as it is set nothing is reported
+  entitle(page, title);
+  page.videos = [v, ...more, ...related];
+  page.root.innerHTML = `<div class="watch">
+    <div class="player"></div>
+    <h1>${esc(title)}</h1>
+    <div class="meta">${facts(channelHtml(v), ago(v.published), v.duration && mins(v.duration))}</div>
+    <div class="place"></div>
+    <div class="tiles"></div>
+    <p class="meta note-line" role="status"></p>
+    <div class="rows" id="more" hidden></div>
+    <details id="about"><summary>Description</summary><div class="text"><p class="meta">Loading…</p></div></details>
+    <div id="next"></div></div>`;
+
+  page.draw = () => {
+    const job = jobs.get(vid), wished = wishes.has(vid), length = lengthOf(v);
+    if (!v.place) stopped = 0;
+    part(".place").hidden = !stopped;
+    fill(part(".place"), stopped ? `<span>${length ? mins(length - stopped) + " left, you" : "You"} stopped at ${clock(stopped)}</span>
+      <button class="link" data-do="restart">Start over</button>` : "");
+    fill(part(".tiles"), tileHtml("later", v.later ? "Saved" : "Watch later", pressed(v.later))
+      + tileHtml("watched", v.watched ? "Watched" : "Mark watched", pressed(v.watched))
+      + (download.enabled ? tileHtml("download", DOWNLOAD[job.status] || "Download",
+        job.status === "done" ? "disabled " + pressed(true) : isBusy(job) ? "disabled" : "") : "")
+      + tileHtml("more", "More", `aria-expanded="${!part("#more").hidden}" aria-controls="more"`));
+    fill(part(".note-line"), [job.status === "failed" && esc(job.error),
+      job.ahead && `${many(job.ahead, "other download")} ${job.ahead > 1 ? "go" : "goes"} first.`,
+      wished && "Saves to this device when it is ready."].filter(Boolean).join(" "));
+    fill(part("#more"), (download.enabled ? rowHtml("device", "Save to device", pressed(wished)) : "")
+      + rowHtml("like", v.liked ? "Liked" : "Like", pressed(v.liked))
+      + rowHtml("hide", v.hidden ? "Put back on Home" : "Remove from Home", pressed(v.hidden))
+      + `<a class="row" ${onYouTube}>${icon("open")}<span class="grow">Open on YouTube</span></a>`);
+    fill(part("#next"), shelfHtml("More from " + v.channel, more, "more", "#/subs/" + v.channel_id) + shelfHtml("More in For you", related, "related"));
+  };
+
+  // What stands in the place of the player: the dimmed picture, a few words and two ways on.
+  const message = (words, main, quiet, attrs = "") => {
+    part(".player").innerHTML = `<div class="message" ${attrs}><img alt="" src="${picture(vid)}"><h2>${words}</h2>${main}${quiet}</div>`;
+  };
+  const player = playback(part(".player"), v, {
+    report: (progress, duration) => { if (!before) setState(vid, { progress, duration }).catch(() => {}); },
+    ended: () => message("Finished", page.list
+      ? `<button class="btn main" data-do="back">${icon("back")}<span>Back to ${esc(page.list)}</span></button>`
+      : `<a class="btn main" href="#/">${icon("home")}<span>Go to Home</span></a>`,
+      '<button class="btn quiet" data-do="again">Watch again</button>'),
+    refused: (code) => message(code === 100 ? "This video is gone from YouTube" : "YouTube does not play this video here",
+      `<a class="btn main" ${onYouTube}>${icon("open")}<span>Open on YouTube</span></a>`,
+      '<button class="btn quiet" data-do="retry">Try again</button>', 'role="alert"'),
+  });
+  page.leave = player.leave;
+  page.keys = player.keys;
+
+  const toggle = (flag) => setState(vid, { [flag]: !v[flag] }).catch(fail);
+  const actions = {
+    later: () => toggle("later"),
+    like: () => toggle("liked"),
+    hide: () => toggle("hidden"),
+    // Taking a mark back brings back the place and Watch later as they were.
+    watched: async () => {
+      const replaced = before, { place, later } = before || v;
+      before = v.watched ? null : { place: v.place, later: v.later };
+      try {
+        await setState(vid, v.watched ? { watched: false, progress: place, later } : { watched: true });
+        stopped = v.place;
+        page.draw();
+      } catch (err) { before = replaced; fail(err); }
+    },
+    download: () => askDownload(vid),
+    device: () => {
+      if (jobs.get(vid).status === "done") return saveFile(vid);
+      if (wishes.delete(vid)) return page.draw();
+      wishes.set(vid, title);
+      askDownload(vid);
+    },
+    more: () => { part("#more").hidden = !part("#more").hidden; page.draw(); },
+    restart: () => { stopped = 0; page.draw(); player.jump(0); },
+    chapter: ({ at }) => { player.jump(Number(at)); scrollTo(0, 0); },
+    back: () => history.go(-page.steps),
+    again: () => { before = null; player.load(0); },
+    retry: () => player.load(v.place),
+  };
+  page.root.addEventListener("click", (e) => {
+    if (e.detail) e.target.closest("a, button, summary")?.blur();  // a mouse press, or Space would press it again
+    const button = e.target.closest("[data-do]");
+    if (button) actions[button.dataset.do](button.dataset);
+  });
+
+  setJob(vid, download);
+  player.load(v.place);
+  describe(part("#about"), vid);
+}
+
+// The uploader's description, and the chapters in it.
+async function describe(about, vid) {
+  const box = about.querySelector(".text");
+  try {
+    const { text, upload_date, views } = await api("description/" + encodeURIComponent(vid));
+    const date = uploadDate(upload_date), marks = chapters(text);
+    const line = facts(date && "Uploaded " + date, views !== null && many(views, "view"), !text.trim() && "No description.");
+    box.innerHTML = `<p class="meta">${line}</p><div>${linkify(text)}</div>`;
+    if (!marks.length) return;
+    const rows = marks.map(({ at, name }) => `<button class="row" data-do="chapter" data-at="${at}">
+      <span class="time">${clock(at)}</span><span class="grow">${esc(name)}</span></button>`).join("");
+    about.insertAdjacentHTML("beforebegin", `<details><summary>Chapters (${marks.length})</summary><div class="rows">${rows}</div></details>`);
+  } catch (err) {
+    box.innerHTML = `<p class="meta">${esc(err.message)}</p>`;
+  }
+}
+
+// ---------- the player ----------
+let playerScript = null;
+
+// YouTube's player script. When it could not be loaded, the next video asks for it again.
+function loadPlayerScript() {
+  playerScript ??= new Promise((done) => {
+    window.onYouTubeIframeAPIReady = done;
+    const tag = document.createElement("script");
+    tag.src = "https://www.youtube.com/iframe_api";
+    tag.addEventListener("error", () => { playerScript = null; });
+    document.head.append(tag);
+  });
+  return playerScript;
+}
+
+// Plays the video in the box, and tells how far it is, when it has ended and when YouTube refuses it.
+function playback(box, v, { report, ended, refused }) {
+  let player = null;  // YouTube's
+  let ticker = null;  // runs from play to pause, also while the video buffers
+  let begun = false;  // M started it in this frame. Before that, phones ignore a play that does not come from the frame
+  const ready = () => player?.seekTo;  // its methods come with the first answer of the frame
+
+  const tell = () => {
+    const at = player.getCurrentTime(), total = player.getDuration(), vid = videoIn(player.getVideoUrl());
+    if (total && at >= 5 && (!vid || vid === v.vid)) report(at, total);  // M can open another video inside the frame
+  };
+  const rest = () => { clearInterval(ticker); ticker = null; };
+  const stop = () => {
+    rest();
+    try { player?.destroy(); } catch { /* frame already gone */ }
+    player = null;
+    begun = false;
+  };
+
+  async function load(start) {
+    stop();
     // The plain youtube.com embed, not youtube-nocookie: it can use the browser's YouTube sign-in,
     // which YouTube asks for when it takes the network for a bot.
-    const src = "https://www.youtube.com/embed/" + encodeURIComponent(vid) + "?" + new URLSearchParams({
-      enablejsapi: 1, rel: 0, playsinline: 1, origin: location.origin, ...(start ? { start } : {}) });
-    const side = [...data.more, ...data.related];
-    view.innerHTML = `<div class="watch"><div>
-      <div class="player"><iframe id="frame" src="${esc(src)}" title="${esc(v.title)}" allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe></div>
-      <h1>${esc(v.title)}</h1>
-      <div class="meta">${v.channel_id ? `<a href="#/subs/${esc(v.channel_id)}">${esc(v.channel)}</a>` : esc(v.channel)}${
-        v.published ? " · " + ago(v.published) : ""}${v.duration ? " · " + clock(v.duration) : ""}</div>
-      <div class="actions">
-        <button class="btn${v.liked ? " on" : ""}" data-toggle="liked" aria-pressed="${!!v.liked}">${v.liked ? "Liked" : "Like"}</button>
-        <button class="btn${v.later ? " on" : ""}" data-toggle="later" aria-pressed="${!!v.later}">${v.later ? "Saved for later" : "Watch later"}</button>
-        <button class="btn${v.watched ? " on" : ""}" data-toggle="watched" aria-pressed="${!!v.watched}">${v.watched ? "Watched" : "Mark watched"}</button>
-        <button class="btn" data-toggle="hidden" aria-pressed="false" title="Remove from For you">Not interested</button>
-        ${data.download.enabled ? '<button class="btn" id="dl"></button><a class="btn" id="save">Save to device</a>' : ""}
-        <a class="btn" href="https://www.youtube.com/watch?v=${esc(vid)}" target="_blank" rel="noopener">Open on YouTube</a>
-      </div><p class="error" id="dlError" role="status"></p>
-      <div class="box" id="desc"><div class="label">Description</div><p class="meta">Loading…</p></div>
-      </div>
-      <aside class="side" aria-label="${data.more.length ? "More from this channel" : "Related"}">${side.map(cardHtml).join("")}</aside></div>`;
-
-    view.querySelectorAll("[data-toggle]").forEach((btn) => btn.addEventListener("click", async () => {
-      const key = btn.dataset.toggle, on = btn.getAttribute("aria-pressed") !== "true";
-      try {
-        await api("state", { method: "POST", body: { vid, [key]: on } });
-        btn.setAttribute("aria-pressed", on);
-        btn.classList.toggle("on", on);
-        btn.textContent = { liked: ["Like", "Liked"], later: ["Watch later", "Saved for later"], watched: ["Mark watched", "Watched"], hidden: ["Not interested", "Hidden from For you"] }[key][on ? 1 : 0];
-      } catch (err) { fail(err); }
-    }));
-    downloadButton(vid, data.download, mine);
-    loadDescription(vid, mine);
-    trackPlayback(vid);
-  }
-
-  // The uploader's own description. Untrusted text: escaped first, then only http(s) links are made clickable.
-  function linkify(text) {
-    return esc(text).replace(/https?:\/\/[^\s<]+[^\s<.,;:!?)\]]/g, (url) => `<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`);
-  }
-
-  async function loadDescription(vid, mine) {
-    let d, error;
-    try { d = await api("description/" + encodeURIComponent(vid)); } catch (err) { error = err.message; }
-    const box = document.getElementById("desc");
-    if (mine !== renderId || !box) return;
-    if (error || !d.text.trim()) { box.innerHTML = `<div class="label">Description</div><p class="meta">${esc(error || "No description.")}</p>`; return; }
-    const date = /^\d{8}$/.test(d.upload_date || "") ? new Date(d.upload_date.replace(/(\d{4})(\d\d)(\d\d)/, "$1-$2-$3")).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" }) : "";
-    const facts = [date && "Uploaded " + date, d.views != null && d.views.toLocaleString() + " views"].filter(Boolean).join(" · ");
-    const long = d.text.length > 400 || d.text.split("\n").length > 6;
-    box.innerHTML = `<div class="label">Description</div>${facts ? `<p class="meta">${esc(facts)}</p>` : ""}
-      <div class="desc-text${long ? " clamp" : ""}">${linkify(d.text)}</div>
-      ${long ? '<button class="chip" id="descMore" aria-expanded="false">Show more</button>' : ""}`;
-    document.getElementById("descMore")?.addEventListener("click", (e) => {
-      const open = box.querySelector(".desc-text").classList.toggle("clamp") === false;
-      e.target.textContent = open ? "Show less" : "Show more";
-      e.target.setAttribute("aria-expanded", open);
-    });
-  }
-
-  // One push sends the video to the homelab's Plex folder. The button then follows the job.
-  // "Save to device" hands that same file to this phone or laptop. If the homelab does not have it yet,
-  // the push fetches it first and the save starts by itself when it lands.
-  function downloadButton(vid, first, mine) {
-    const btn = document.getElementById("dl"), note = document.getElementById("dlError"), save = document.getElementById("save");
-    if (!btn) return;
-    save.href = `/file/${encodeURIComponent(vid)}?token=${encodeURIComponent(token())}`;  // the file the homelab already has
-    let wanted = false, status = first.status;
-    const show = (d) => {
-      if (mine !== renderId) return;
-      const busy = d.status === "queued" || d.status === "running";
-      status = d.status;
-      if (!busy && wanted) { wanted = false; if (d.status === "done") location.assign(save.href); }
-      save.textContent = wanted ? "Saves when it is ready…" : "Save to device";
-      save.classList.toggle("busy", wanted);
-      const waiting = d.status === "queued" && d.ahead ? `Waiting for ${d.ahead} other download${d.ahead > 1 ? "s" : ""}…` : "";
-      btn.textContent = waiting || { queued: "Queued for Plex…", running: "Downloading to Plex…", done: "On Plex", failed: "Download failed, retry" }[d.status] || "Download to Plex";
-      btn.disabled = busy || d.status === "done";
-      btn.classList.toggle("on", d.status === "done");
-      note.textContent = d.status === "failed" ? d.error || "" : "";
-      if (busy) setTimeout(() => { if (mine === renderId) api("download/" + encodeURIComponent(vid)).then(show).catch(() => show(d)); }, 5000);
-    };
-    btn.addEventListener("click", () => {
-      btn.disabled = true;
-      api("download", { method: "POST", body: { vid } }).then(show).catch((err) => { btn.disabled = false; fail(err); });
-    });
-    save.addEventListener("click", (e) => {
-      if (status === "done") return;                 // the link itself saves the file
-      e.preventDefault();
-      if (wanted) return;
-      wanted = true;
-      if (status === "queued" || status === "running") return;   // the next poll picks it up
-      api("download", { method: "POST", body: { vid } }).then(show).catch((err) => { wanted = false; show({ status }); fail(err); });
-    });
-    show(first);
-  }
-
-  // ---------- playback tracking ----------
-  function loadYouTubeApi() {
-    if (window.YT && window.YT.Player) return Promise.resolve();
-    return new Promise((resolve) => {
-      const prev = window.onYouTubeIframeAPIReady;
-      window.onYouTubeIframeAPIReady = () => { prev && prev(); resolve(); };
-      if (!document.getElementById("ytapi")) {
-        const s = document.createElement("script");
-        s.id = "ytapi"; s.src = "https://www.youtube.com/iframe_api";
-        document.head.appendChild(s);
-      }
-    });
-  }
-
-  function stopPlayer() {
-    clearInterval(ticker); ticker = null;
-    if (player) { try { player.destroy(); } catch { /* frame already gone */ } player = null; }
-  }
-
-  async function trackPlayback(vid) {
-    const mine = renderId;
-    await loadYouTubeApi();
-    if (mine !== renderId || !document.getElementById("frame")) return;
-    let done = false, captionsSet = false;
-    const report = (ended) => {
-      if (!player || typeof player.getCurrentTime !== "function") return;
-      const at = player.getCurrentTime() || 0, total = player.getDuration() || 0;
-      if (!total || at < 5) return;
-      const body = { vid, progress: at, duration: total };
-      if (!done && (ended || at / total >= 0.9)) { body.watched = true; body.later = false; done = true; }
-      api("state", { method: "POST", body }).catch(() => {});
-    };
+    const src = "https://www.youtube.com/embed/" + encodeURIComponent(v.vid) + "?" + new URLSearchParams({
+      enablejsapi: 1, rel: 0, playsinline: 1, origin: location.origin, ...(start && { start: Math.floor(start) }) });
+    box.innerHTML = `<iframe id="frame" src="${esc(src)}" title="${esc(v.title)}" allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
+      allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe>`;
+    const frame = box.firstChild;
+    await loadPlayerScript();
+    if (!frame.isConnected) return;  // M has left, or a newer frame is there
+    let captionsSet = false;
     // No embed parameter turns captions off. Only once per video, so the CC button still works.
     const captionsOff = () => {
       if (captionsSet || !player.getOptions().includes("captions")) return;
       captionsSet = true;
       player.setOption("captions", "track", {});
     };
-    player = new YT.Player("frame", { events: { onApiChange: captionsOff, onStateChange: (e) => {
-      clearInterval(ticker); ticker = null;
-      if (e.data === YT.PlayerState.PLAYING) ticker = setInterval(() => report(false), 15000);
-      if (e.data === YT.PlayerState.PAUSED) report(false);
-      if (e.data === YT.PlayerState.ENDED) report(true);
-    } } });
+    player = new YT.Player("frame", { events: {
+      onApiChange: captionsOff,
+      onError: (e) => { stop(); refused(e.data); },
+      onStateChange: ({ data }) => {
+        if (data === YT.PlayerState.PLAYING) { begun = true; ticker ??= setInterval(tell, 15000); }
+        if (data === YT.PlayerState.PAUSED) { rest(); tell(); }
+        if (data === YT.PlayerState.ENDED) { tell(); stop(); ended(); }
+      },
+    } });
   }
 
-  // ---------- routing ----------
-  async function route() {
-    const mine = ++renderId;
-    stopPlayer();
-    const [path, query = ""] = location.hash.replace(/^#\/?/, "").split("?");
-    const parts = path.split("/").filter(Boolean).map(decodeURIComponent);
-    const params = new URLSearchParams(query);
-    const section = parts[0] || "home";
-    document.querySelectorAll(".nav a").forEach((a) => a.classList.toggle("on", a.dataset.nav === section));
-    if (section !== "search") searchBox.value = "";
-    view.innerHTML = `<p class="empty">Loading…</p>`;
-    window.scrollTo(0, 0);
-    try {
-      let html;
-      if (section === "home") html = await home();
-      else if (section === "subs") await subs(parts[1]);
-      else if (section === "foryou") await forYou(parts[1]);
-      else if (section === "interests") await interestsPage();
-      else if (section === "later") await list("later", "Watch later", "Nothing saved. Use the + on any video.");
-      else if (section === "liked") await list("liked", "Liked", "No likes yet.");
-      else if (section === "history") await list("history", "History", "Nothing watched yet.");
-      else if (section === "channels") await channelsPage();
-      else if (section === "search") html = await search(params);
-      else if (section === "watch" && parts[1]) await watch(parts[1]);
-      else html = `<p class="empty">Page not found.</p>`;
-      if (html !== undefined && mine === renderId) view.innerHTML = html;
-    } catch (err) {
-      if (mine === renderId && err.message !== "Token required") {
-        const offline = err instanceof TypeError;  // fetch could not reach the server
-        view.innerHTML = `<p class="error" role="alert">${esc(offline ? "Cannot reach Tube. It only answers on the home network." : err.message)}</p>
-          <p class="empty"><button class="btn" id="retry">Try again</button></p>`;
-        document.getElementById("retry").addEventListener("click", route);
-      }
-    }
+  function jump(at) {
+    if (!ready()) load(at);
+    else if (begun) { player.seekTo(at, true); player.playVideo(); }
+    else player.cueVideoById({ videoId: v.vid, startSeconds: at });
   }
 
-  // Watch later buttons on cards, anywhere in the page.
-  view.addEventListener("click", async (e) => {
-    const btn = e.target.closest(".save");
-    if (!btn) return;
-    const on = btn.dataset.later !== "1";
-    try {
-      await api("state", { method: "POST", body: { vid: btn.closest(".card").dataset.vid, later: on } });
-      btn.dataset.later = on ? 1 : 0;
-      btn.classList.toggle("on", on);
-      btn.setAttribute("aria-pressed", on);
-      btn.textContent = on ? "✓" : "+";
-    } catch (err) { fail(err); }
-  });
-
-  document.getElementById("search").addEventListener("submit", (e) => {
+  function keys(e) {
+    const seek = (seconds) => player.seekTo(Math.max(0, player.getCurrentTime() + seconds), true);
+    const play = () => ticker ? player.pauseVideo() : player.playVideo();
+    const act = {
+      " ": play, k: play, arrowleft: () => seek(-5), arrowright: () => seek(5),
+      f: () => document.fullscreenElement ? document.exitFullscreen() : box.firstChild.requestFullscreen(),
+    }[e.key.toLowerCase()];
+    if (!act || !ready() || e.shiftKey || (e.key === " " && e.target.closest("a, button, summary"))) return;
     e.preventDefault();
-    const q = searchBox.value.trim();
-    if (q) location.hash = "#/search?q=" + encodeURIComponent(q);
+    act();
+  }
+
+  return { load, jump, keys, leave() { if (ticker) tell(); stop(); } };
+}
+
+// ---------- downloads ----------
+// One push sends the video to the homelab's Plex folder. "Save to device" hands that same file to this phone or laptop:
+// if it is not there yet, that is a wish, kept until the file lands, on whatever page M is then.
+const jobs = new Map();    // by video: the last known state of its download
+const wishes = new Map();  // by video: its title
+const isBusy = (job) => job.status === "queued" || job.status === "running";
+const isOpen = (vid) => shown.args[0] === vid;
+
+function setJob(vid, job) {
+  const title = wishes.get(vid);
+  jobs.set(vid, job);
+  const landed = !isBusy(job) && wishes.delete(vid), done = job.status === "done";
+  if (isOpen(vid)) {
+    if (landed && done) saveFile(vid);
+    shown.draw?.();
+  } else if (landed) {
+    if (done) note(title + " is ready", "Save", () => saveFile(vid));
+    else note(title + " could not be downloaded");
+  }
+}
+
+function askDownload(vid) {
+  api("download", { method: "POST", body: { vid } }).then((job) => setJob(vid, job), (err) => {
+    setJob(vid, jobs.get(vid));
+    fail(err);
   });
-  document.addEventListener("keydown", (e) => {
-    if (e.key === "/" && !/^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName)) { e.preventDefault(); searchBox.focus(); }
-  });
-  window.addEventListener("hashchange", route);
-  route();
-  // Installed-app support. Service workers need HTTPS (or localhost); on plain HTTP this is skipped.
-  if ("serviceWorker" in navigator && window.isSecureContext) navigator.serviceWorker.register("sw.js").catch(() => {});
-})();
+}
+
+function saveFile(vid) { location.assign(`/file/${encodeURIComponent(vid)}?token=${encodeURIComponent(token())}`); }
+
+setInterval(() => {
+  for (const [vid, job] of jobs) {
+    if (isBusy(job) && (isOpen(vid) || wishes.has(vid))) api("download/" + encodeURIComponent(vid)).then((now) => setJob(vid, now), () => {});
+  }
+}, 5000);
+
+// ---------- start ----------
+document.addEventListener("click", (e) => {
+  const link = e.target.closest('a[href^="#/"]');
+  if (!link || e.metaKey || e.ctrlKey || e.shiftKey) return;
+  e.preventDefault();
+  go(link.getAttribute("href"));
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && filter !== null) { e.preventDefault(); closeRecent(); }
+  if (e.metaKey || e.ctrlKey || e.altKey || e.target.closest("input")) return;
+  if (e.key === "/") { e.preventDefault(); startSearch(); }
+  else shown.keys?.(e);
+});
+
+let hiddenAt = Date.now();
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) { hiddenAt = Date.now(); return; }
+  // Search results stay: they would cost another search on YouTube.
+  const list = shown.route.kept && shown.route !== ROUTES.search;
+  if (list && scrollY < 200 && Date.now() - hiddenAt > 600_000) refresh(shown);
+});
+
+history.scrollRestoration = "manual";
+window.addEventListener("hashchange", visit);
+visit();
+// Installed-app support. Service workers need HTTPS (or localhost); on plain HTTP this is skipped.
+if ("serviceWorker" in navigator && window.isSecureContext) navigator.serviceWorker.register("sw.js").catch(() => {});

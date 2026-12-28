@@ -14,25 +14,51 @@
 <link rel="apple-touch-icon" href="icon-180.png">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23e5484d'/%3E%3Cpath d='M13 10l9 6-9 6z' fill='white'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="style.css">
+<link rel="modulepreload" href="text.js">
 </head>
 <body>
+<!-- Icons: Lucide, ISC licence. -->
+<svg style="display:none" aria-hidden="true">
+  <symbol id="i-home" viewBox="0 0 24 24"><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-6a2 2 0 0 1 2.582 0l7 6A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/></symbol>
+  <symbol id="i-channels" viewBox="0 0 24 24"><path d="m17 2-5 5-5-5"/><rect width="20" height="15" x="2" y="7" rx="2"/></symbol>
+  <symbol id="i-foryou" viewBox="0 0 24 24"><path d="M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z"/><path d="M20 2v4"/><path d="M22 4h-4"/><circle cx="4" cy="20" r="2"/></symbol>
+  <symbol id="i-later" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></symbol>
+  <symbol id="i-history" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+  <symbol id="i-watched" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m16 9-5.5 5.5L8 12"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 15V3"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="M12 5v14"/></symbol>
+  <symbol id="i-edit" viewBox="0 0 24 24"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="i-device" viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="2" ry="2"/><path d="M12 18h.01"/></symbol>
+  <symbol id="i-like" viewBox="0 0 24 24"><path d="M2 9.5a5.5 5.5 0 0 1 9.591-3.676.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5c0 2.29-1.5 4-3 5.5l-5.492 5.313a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5"/></symbol>
+  <symbol id="i-hide" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M8 12h8"/></symbol>
+  <symbol id="i-open" viewBox="0 0 24 24"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></symbol>
+  <symbol id="i-again" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></symbol>
+</svg>
 <header class="top">
-  <a class="logo" href="#/"><span class="mark" aria-hidden="true"></span>Tube</a>
+  <a class="logo" href="#/" aria-label="Tube, Home"><span class="mark"></span><b>Tube</b></a>
   <form id="search" role="search">
-    <input id="q" type="search" placeholder="Search your channels and YouTube" autocomplete="off" aria-label="Search">
+    <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+    <input id="q" type="search" enterkeyhint="search" placeholder="Search" aria-label="Search" autocomplete="off">
+    <div class="recent" id="recent" hidden></div>
   </form>
 </header>
-<nav class="nav" aria-label="Sections">
-  <a href="#/" data-nav="home">Home</a>
-  <a href="#/foryou" data-nav="foryou">For you</a>
-  <a href="#/subs" data-nav="subs">Subscriptions</a>
-  <a href="#/later" data-nav="later">Watch later</a>
-  <a href="#/liked" data-nav="liked">Liked</a>
-  <a href="#/history" data-nav="history">History</a>
-  <a href="#/channels" data-nav="channels">Channels</a>
-  <a href="#/interests" data-nav="interests">Interests</a>
+<nav class="nav" id="nav" aria-label="Pages">
+  <a href="#/" data-nav="home"><svg class="icon" aria-hidden="true"><use href="#i-home"/></svg>Home</a>
+  <button type="button" class="phone" data-nav="search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>Search</button>
+  <a href="#/subs" data-nav="subs"><svg class="icon" aria-hidden="true"><use href="#i-channels"/></svg>Channels</a>
+  <a href="#/foryou" class="laptop" data-nav="foryou"><svg class="icon" aria-hidden="true"><use href="#i-foryou"/></svg>For you</a>
+  <a href="#/later" data-nav="later"><svg class="icon" aria-hidden="true"><use href="#i-later"/></svg>Watch later</a>
+  <a href="#/history" data-nav="history"><svg class="icon" aria-hidden="true"><use href="#i-history"/></svg>History</a>
 </nav>
+<div class="veil" id="veil" hidden></div>
 <main id="view" tabindex="-1"></main>
-<script src="app.js"></script>
+<div class="note" id="note" role="status"></div>
+<script type="module" src="app.js"></script>
 </body>
 </html>

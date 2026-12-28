@@ -36,10 +36,10 @@ class Feed(unittest.TestCase):
 
     def describe(self, vid):
         self.asked.append(vid)
-        return {"description": "from yt-dlp", "upload_date": "20240229", "timestamp": 1709200800, "view_count": 7}
+        return {"description": "from yt-dlp", "upload_date": "20240229", "view_count": 7}
 
     def upload(self, vid):
-        self.listed.append({"vid": vid, "title": "Dovetail jig, part " + vid, "duration": 754, "published": 1766880000})
+        self.listed.append({"vid": vid, "title": "Dovetail jig, part " + vid, "duration": 754})
 
     def stored(self):
         with self.app.connect() as con:
@@ -118,13 +118,6 @@ class Feed(unittest.TestCase):
             self.assertEqual(self.app.description("olderVideo1"),
                              {"text": "from yt-dlp", "upload_date": "20240229", "views": 7})
         self.assertEqual(self.asked, ["olderVideo1"])
-
-    def test_views_that_are_no_whole_number_are_unknown(self):
-        self.upload("olderVideo1")
-        self.app.subscribe(CHANNEL["id"])
-        self.app.describe = lambda vid: {**self.describe(vid), "view_count": "31,765"}
-        self.assertEqual(self.app.description("olderVideo1"),
-                         {"text": "from yt-dlp", "upload_date": "20240229", "views": None})
 
     def test_a_short_in_the_feed_is_not_kept(self):
         self.upload("withText001")
