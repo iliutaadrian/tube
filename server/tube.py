@@ -142,15 +142,24 @@ def channel_url(text):
     raise HttpError(400, "Give a YouTube channel URL, an @handle or a UC... channel id")
 
 
+def run_ytdlp(cmd, timeout):
+    """The output of a yt-dlp command. A failure is raised with YouTube's own reason, short enough to show."""
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"YouTube did not answer in {timeout} seconds") from None
+    text = out.stdout.strip()
+    if out.returncode != 0 or not text:
+        raise RuntimeError(out.stderr.rpartition("ERROR:")[2].strip()[:300] or "yt-dlp failed")
+    return text
+
+
 def ytdlp_list(ytdlp, url, limit=None):
     """List a channel's uploads, newest first: {"id", "name", "entries": [{vid, title, duration}]}."""
     cmd = [*ytdlp, "--flat-playlist", "--no-warnings", "-J"]
     if limit:
         cmd += ["--playlist-end", str(limit)]
-    out = subprocess.run(cmd + ["--", url], capture_output=True, text=True, timeout=600)
-    if out.returncode != 0:
-        raise RuntimeError((out.stderr or "yt-dlp failed").strip()[-300:])
-    data = json.loads(out.stdout)
+    data = json.loads(run_ytdlp(cmd + ["--", url], timeout=600))
     entries = [{"vid": e["id"], "title": e.get("title") or "", "duration": e.get("duration")}
                for e in data.get("entries") or [] if e and VID_RE.fullmatch(e.get("id") or "")]
     return {"id": data.get("channel_id"), "name": data.get("channel") or data.get("uploader"), "entries": entries}
@@ -158,12 +167,10 @@ def ytdlp_list(ytdlp, url, limit=None):
 
 def ytdlp_search(ytdlp, query, limit):
     """YouTube's own search results for a phrase, in its order, without Shorts and live streams."""
-    out = subprocess.run([*ytdlp, "--flat-playlist", "--no-warnings", "-J", "--", f"ytsearch{int(limit)}:{query}"],
-                         capture_output=True, text=True, timeout=120)
-    if out.returncode != 0:
-        raise RuntimeError((out.stderr or "yt-dlp failed").strip()[-300:])
+    out = run_ytdlp([*ytdlp, "--flat-playlist", "--no-warnings", "-J", "--", f"ytsearch{int(limit)}:{query}"],
+                    timeout=30)
     found = []
-    for e in json.loads(out.stdout).get("entries") or []:
+    for e in json.loads(out).get("entries") or []:
         if not e or not VID_RE.fullmatch(e.get("id") or "") or "/shorts/" in (e.get("url") or ""):
             continue
         if not isinstance(e.get("duration"), (int, float)) or e["duration"] < MIN_SECONDS:
@@ -185,23 +192,17 @@ def ytdlp_download(ytdlp, vid, dest, tmp, height=720):
            "-P", dest, "-P", "temp:" + tmp,  # partial files stay out of the Plex folder
            "-o", name + ".%(ext)s", "-o", "thumbnail:" + name + "-thumb.%(ext)s",
            "--print", "after_move:filepath", "--", f"https://www.youtube.com/watch?v={vid}"]
-    out = subprocess.run(cmd, capture_output=True, text=True, timeout=3 * 3600)
-    lines = [line for line in out.stdout.splitlines() if line.strip()]
-    if out.returncode != 0 or not lines:
-        raise RuntimeError((out.stderr or "yt-dlp failed").strip()[-300:])
-    return lines[-1]
+    return run_ytdlp(cmd, timeout=3 * 3600).splitlines()[-1]
 
 
 def ytdlp_describe(ytdlp, vid):
     """The uploader's description plus upload date (YYYYMMDD) and views. No download."""
     # Nothing is played here, so yt-dlp need not unlock the video formats: that is most of its work.
-    out = subprocess.run([*ytdlp, "--skip-download", "--no-playlist", "--no-warnings",
-                          "--no-js-runtimes", "--extractor-args", "youtube:skip=hls,dash",
-                          "--print", "%(.{description,upload_date,view_count})j",
-                          "--", f"https://www.youtube.com/watch?v={vid}"], capture_output=True, text=True, timeout=120)
-    if out.returncode != 0 or not out.stdout.strip():
-        raise RuntimeError((out.stderr or "yt-dlp failed").strip()[-300:])
-    return json.loads(out.stdout.strip().splitlines()[-1])
+    out = run_ytdlp([*ytdlp, "--skip-download", "--no-playlist", "--no-warnings",
+                     "--no-js-runtimes", "--extractor-args", "youtube:skip=hls,dash",
+                     "--print", "%(.{description,upload_date,view_count})j",
+                     "--", f"https://www.youtube.com/watch?v={vid}"], timeout=120)
+    return json.loads(out.splitlines()[-1])
 
 
 def fetch_rss(channel_id):
@@ -328,7 +329,7 @@ class App:
                     print(f"video {entry['vid']}: {e}", file=sys.stderr, flush=True)
             error = None
         except Exception as e:
-            error = str(e)[-300:]
+            error = str(e)
         with self.connect() as con:
             con.execute("UPDATE channels SET refreshed_at = ?, error = ? WHERE id = ?",
                         (int(time.time()), error, channel_id))
@@ -422,7 +423,7 @@ class App:
         try:
             entries, error = self.search_youtube(row["name"], INTEREST_RESULTS), None
         except Exception as e:
-            entries, error = None, str(e)[-300:] or "Search failed"
+            entries, error = None, str(e) or "Search failed"
         with self.connect() as con:
             if entries is not None:
                 self.store_found(con, entries)
@@ -536,7 +537,7 @@ class App:
                 raise RuntimeError(f"Only {free_gb:.0f} GB free on the homelab, download skipped")
             path = self.download(row["vid"])
         except Exception as e:
-            error = str(e)[-300:] or "Download failed"
+            error = str(e) or "Download failed"
             print(f"download {row['vid']} failed: {error}", file=sys.stderr, flush=True)
         with self.connect() as con:
             con.execute("UPDATE downloads SET status = ?, error = ?, path = ?, finished_at = ? WHERE vid = ?",
@@ -616,7 +617,7 @@ class App:
             try:
                 entries = self.search_youtube(text, SEARCH_RESULTS)
             except Exception as e:
-                error = str(e)[-300:] or "Search failed"
+                error = str(e) or "Search failed"
         with self.connect() as con:
             self.store_found(con, entries)
             return {"subs": self.search_channels(con, text), "youtube": self.cards(con, [e["vid"] for e in entries]),
