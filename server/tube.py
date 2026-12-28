@@ -52,6 +52,7 @@ MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=ut
         ".png": "image/png", ".svg": "image/svg+xml"}
 PAGE = 48
 SHELF = 4
+MORE = 6  # videos in each list of the video page
 REFRESH_WINDOW = 30  # newest videos listed per channel on a routine refresh
 DESCRIBE_AHEAD = 3  # newest videos per channel that yt-dlp describes when the feed did not
 DAY = 86400
@@ -650,13 +651,16 @@ class App:
         if not known:
             self.look_up(vid)
         with self.connect() as con:
-            card, = self.cards(con, [vid])
-            more = con.execute(f"{SUB_SELECT} WHERE v.channel_id = ? AND v.vid != ? ORDER BY v.sort_key DESC LIMIT ?",
-                               (card["channel_id"], vid, SHELF))
+            more = con.execute(  # same channel: the next upload after this one, then the newest
+                f"{SUB_SELECT} JOIN sub_videos this ON this.channel_id = v.channel_id "
+                f"WHERE this.vid = ? AND v.vid != this.vid AND {UNOPENED} "
+                "ORDER BY v.vid = (SELECT vid FROM sub_videos WHERE channel_id = this.channel_id "
+                "AND sort_key > this.sort_key ORDER BY sort_key LIMIT 1) DESC, v.sort_key DESC LIMIT ?", (vid, MORE))
             related = con.execute(  # same interest
                 "SELECT b.vid FROM interest_videos a JOIN interest_videos b ON b.interest_id = a.interest_id "
-                "WHERE a.vid = ? AND b.vid != ? ORDER BY b.rank LIMIT ?", (vid, vid, SHELF))
-            return {"video": card, "more": [sub_card(r) for r in more],
+                f"LEFT JOIN state s ON s.vid = b.vid WHERE a.vid = ? AND b.vid != a.vid AND {UNOPENED} "
+                "GROUP BY b.vid ORDER BY MIN(b.rank) LIMIT ?", (vid, MORE))
+            return {"video": self.cards(con, [vid])[0], "more": [sub_card(r) for r in more],
                     "related": self.cards(con, [r["vid"] for r in related]),
                     "download": self.download_status(con, vid)}
 
