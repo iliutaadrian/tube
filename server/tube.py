@@ -16,6 +16,7 @@ Config: tube.json next to this file, or the path in TUBE_CONFIG.
   DELETE /api/interests/<id>               remove an interest
   GET    /api/foryou?interest=&offset=     the interests' search results, blended
   GET    /api/search?q=                    your channels plus a live YouTube search
+  GET    /api/search?q=&in=channels        only your channels, at once
   GET    /api/video/<vid>                  one video with related videos
   GET    /api/list?kind=later|liked|history|unfinished
   POST   /api/state {"vid": ..., liked, later, watched, progress, duration, hidden}
@@ -37,6 +38,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -231,6 +233,13 @@ def place(progress, duration):
     return progress if progress > STARTED and not finished(progress, duration) else 0
 
 
+def fold(text):
+    """The words of a text as the search compares them: small letters, no accents, one space before each.
+    Also an SQLite function."""
+    plain = "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
+    return " " + " ".join(re.findall(r"\w+", plain.lower()))
+
+
 def flags(row):
     progress, duration = row["progress"] or 0, row["seen_duration"]
     return {"liked": bool(row["liked"]), "later": bool(row["later"]), "hidden": bool(row["hidden"]),
@@ -283,6 +292,7 @@ class App:
             con.execute("PRAGMA journal_mode = WAL")
             con.execute("PRAGMA foreign_keys = ON")
             con.create_function("place", 2, place)
+            con.create_function("fold", 1, fold)
             with con:
                 yield con
         finally:
@@ -599,20 +609,27 @@ class App:
                 "ORDER BY c.name COLLATE NOCASE")]}
 
     def search(self, q):
-        """Your channels by title, then a live YouTube search. The results are kept so they can be played."""
+        """Your channels, and a live YouTube search unless in=channels. The results are kept so they can be played."""
         text = " ".join((q.get("q") or "").split())[:100]
-        if not text:
-            return {"subs": [], "youtube": [], "error": None}
-        like = "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-        try:
-            entries, error = self.search_youtube(text, SEARCH_RESULTS), None
-        except Exception as e:
-            entries, error = [], str(e)[-300:] or "Search failed"
+        entries, error = [], None
+        if text and q.get("in") != "channels":
+            try:
+                entries = self.search_youtube(text, SEARCH_RESULTS)
+            except Exception as e:
+                error = str(e)[-300:] or "Search failed"
         with self.connect() as con:
-            subs = [sub_card(r) for r in con.execute(
-                f"{SUB_SELECT} WHERE v.title LIKE ? ESCAPE '\\' ORDER BY v.sort_key DESC LIMIT 24", (like,))]
             self.store_found(con, entries)
-            return {"subs": subs, "youtube": self.cards(con, [e["vid"] for e in entries]), "error": error}
+            return {"subs": self.search_channels(con, text), "youtube": self.cards(con, [e["vid"] for e in entries]),
+                    "error": error}
+
+    def search_channels(self, con, text):
+        """Every typed word begins a word of the title or of the channel's name."""
+        words = fold(text).split()
+        if not words:
+            return []
+        every = " AND ".join(["instr(fold(v.title || ' ' || c.name), ?) > 0"] * len(words))
+        return [sub_card(r) for r in con.execute(
+            f"{SUB_SELECT} WHERE {every} ORDER BY v.sort_key DESC LIMIT 24", [" " + word for word in words])]
 
     def video(self, vid):
         with self.connect() as con:

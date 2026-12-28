@@ -19,18 +19,26 @@ class TubeCase(unittest.TestCase):
         clock = mock.patch.object(tube.time, "time", lambda: self.now)
         clock.start()
         self.addCleanup(clock.stop)
-        self.listed, self.feed, self.results = {}, {}, []
+        self.listed, self.feed, self.results, self.searched = {}, {}, [], []
         self.start()
 
     def start(self):
         self.app = tube.App({"data_dir": self.dir.name}, list_channel=lambda url, limit: self.listed,
-                            rss=lambda channel_id: self.feed, search=lambda query, limit: self.results)
+                            rss=lambda channel_id: self.feed, search=self.search_youtube)
 
-    def follow(self, name, *ages, dated=True):
+    def search_youtube(self, query, limit):
+        self.searched.append(query)
+        if isinstance(self.results, Exception):
+            raise self.results
+        return self.results
+
+    def follow(self, name, *ages, titles=None, dated=True):
         """Subscribe to a channel with an upload for each age in days, newest first. Returns their ids."""
-        vids = [f"{name[:6]:-<6}{n:05}" for n in range(len(ages))]
-        self.listed = {"id": f"UC{name:-<22}", "name": name,
-                       "entries": [{"vid": vid, "title": "Dovetail jig, part " + vid, "duration": 754} for vid in vids]}
+        key = name.replace(" ", "")
+        vids = [f"{key[:6]:-<6}{n:05}" for n in range(len(ages))]
+        titles = titles or ["Dovetail jig, part " + vid for vid in vids]
+        self.listed = {"id": f"UC{key:-<22}", "name": name,
+                       "entries": [{"vid": vid, "title": title, "duration": 754} for vid, title in zip(vids, titles)]}
         self.feed = {vid: (int(self.now - age * DAY), 900, "Plans") for vid, age in zip(vids, ages)} if dated else {}
         self.app.subscribe(self.listed["id"])
         return vids
