@@ -53,6 +53,7 @@ SHELF = 12
 REFRESH_WINDOW = 30  # newest videos listed per channel on a routine refresh
 DESCRIBE_AHEAD = 3  # newest videos per channel that yt-dlp describes when the feed did not
 DAY = 86400
+STARTED = 30  # seconds played before a video counts as opened
 VID_RE = re.compile(r"[\w-]{11}")
 INTEREST_RESULTS = 30  # search results kept per interest
 SEARCH_RESULTS = 20
@@ -102,12 +103,14 @@ CREATE TABLE IF NOT EXISTS downloads (
 );
 """
 
-FOUND_SELECT = """SELECT v.vid, v.title, v.channel, v.channel_id, v.duration, v.views,
-  s.liked, s.later, s.watched_at, s.progress, s.duration AS seen_duration
+# What flags() reads.
+STATE_COLUMNS = "s.liked, s.later, s.hidden, s.watched_at, s.progress, s.duration AS seen_duration"
+FOUND_SELECT = f"""SELECT v.vid, v.title, v.channel, v.channel_id, v.duration, v.views, {STATE_COLUMNS}
   FROM found_videos v LEFT JOIN state s ON s.vid = v.vid"""
-SUB_SELECT = """SELECT v.vid, v.title, c.name AS channel, v.channel_id, v.duration, v.views, v.published,
-  v.date_approx, s.liked, s.later, s.watched_at, s.progress, s.duration AS seen_duration
+SUB_SELECT = f"""SELECT v.vid, v.title, c.name AS channel, v.channel_id, v.duration, v.views, v.published,
+  v.date_approx, {STATE_COLUMNS}
   FROM sub_videos v JOIN channels c ON c.id = v.channel_id LEFT JOIN state s ON s.vid = v.vid"""
+UNFINISHED = "place(progress, duration) > 0 AND watched_at IS NULL AND hidden = 0"  # for the state table alone
 KNOWN_TITLE = "SELECT title FROM sub_videos WHERE vid = ? UNION ALL SELECT title FROM found_videos WHERE vid = ?"
 
 
@@ -212,9 +215,21 @@ def fetch_rss(channel_id):
     return out
 
 
+def finished(progress, duration):
+    """True when only the end is left: the last 3 minutes, or the last fifth of a short video."""
+    return bool(duration) and duration - progress <= min(180, duration / 5)
+
+
+def place(progress, duration):
+    """Seconds to go on from, 0 when the video was hardly started or stopped at its end. Also an SQLite function."""
+    return progress if progress > STARTED and not finished(progress, duration) else 0
+
+
 def flags(row):
-    return {"liked": bool(row["liked"]), "later": bool(row["later"]), "watched": row["watched_at"] is not None,
-            "progress": row["progress"] or 0, "seen_duration": row["seen_duration"]}
+    progress, duration = row["progress"] or 0, row["seen_duration"]
+    return {"liked": bool(row["liked"]), "later": bool(row["later"]), "hidden": bool(row["hidden"]),
+            "watched": row["watched_at"] is not None or finished(progress, duration),
+            "place": place(progress, duration), "progress": progress, "seen_duration": duration}
 
 
 def found_card(row):
@@ -256,6 +271,7 @@ class App:
             con.row_factory = sqlite3.Row
             con.execute("PRAGMA journal_mode = WAL")
             con.execute("PRAGMA foreign_keys = ON")
+            con.create_function("place", 2, place)
             with con:
                 yield con
         finally:
@@ -539,8 +555,7 @@ class App:
 
         with self.connect() as con:
             add("continue", "Continue watching", self.cards(con, [r["vid"] for r in con.execute(
-                "SELECT vid FROM state WHERE progress > 30 AND watched_at IS NULL AND hidden = 0 "
-                "ORDER BY updated_at DESC LIMIT 6")]))
+                f"SELECT vid FROM state WHERE {UNFINISHED} ORDER BY updated_at DESC LIMIT 6")]))
             add("subs", "New from your channels", [sub_card(r) for r in con.execute(
                 f"{SUB_SELECT} WHERE v.date_approx = 0 AND s.watched_at IS NULL AND COALESCE(s.hidden, 0) = 0 "
                 "ORDER BY v.sort_key DESC LIMIT ?", (SHELF,))], "#/subs")
@@ -658,8 +673,7 @@ class App:
         with self.connect() as con:
             con.execute("INSERT OR IGNORE INTO state (vid, updated_at) VALUES (?, ?)", (vid, now))
             con.execute(f"UPDATE state SET {', '.join(sets)} WHERE vid = ?", args + [vid])
-            row = con.execute("SELECT liked, later, watched_at, progress, duration AS seen_duration "
-                              "FROM state WHERE vid = ?", (vid,)).fetchone()
+            row = con.execute(f"SELECT {STATE_COLUMNS} FROM state s WHERE s.vid = ?", (vid,)).fetchone()
         return {"vid": vid, **flags(row)}
 
     def unsubscribe(self, channel_id):
