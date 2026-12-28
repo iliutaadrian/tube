@@ -119,6 +119,13 @@ class Feed(unittest.TestCase):
                              {"text": "from yt-dlp", "upload_date": "20240229", "views": 7})
         self.assertEqual(self.asked, ["olderVideo1"])
 
+    def test_views_that_are_no_whole_number_are_unknown(self):
+        self.upload("olderVideo1")
+        self.app.subscribe(CHANNEL["id"])
+        self.app.describe = lambda vid: {**self.describe(vid), "view_count": "31,765"}
+        self.assertEqual(self.app.description("olderVideo1"),
+                         {"text": "from yt-dlp", "upload_date": "20240229", "views": None})
+
     def test_a_short_in_the_feed_is_not_kept(self):
         self.upload("withText001")
         self.feed = {"withText001": (PUBLISHED, 12, "Long video"), "aShortClip1": (PUBLISHED, 900, "#shorts")}
