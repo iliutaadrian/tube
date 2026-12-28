@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 
-from tube_case import DAY, TubeCase, tube
+from tube_case import DAY, TubeCase, rounded, tube
 
 # Gives dates only when it is asked for them, like yt-dlp.
 FAKE_YTDLP = """
@@ -77,14 +77,26 @@ class ChannelVideos(TubeCase):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertIsNone(self.app.refresh_channel(self.listed["id"]))
 
-    def upload(self, vid):
-        """A new upload, listed first. The feed does not have it."""
-        self.listed["entries"].insert(0, {"vid": vid, "title": "Fresh from the bench", "duration": 754,
-                                          "published": self.now - 7200})
+    def upload(self, vid, age=0.1, place=0):
+        """A video that is new in the list, this many days old. The feed does not have it."""
+        self.listed["entries"].insert(place, {"vid": vid, "title": "Fresh from the bench", "duration": 754,
+                                              "published": age and int(self.now - rounded(age) * DAY)})
 
     def says(self, vid, **more):
         """What yt-dlp answers about one video."""
         self.about[vid] = {"description": "Plans", "upload_date": "20251228", **more}
+
+    def come_at_once(self, *ages, earlier):
+        """Uploads of these ages in days, listed in one refresh while the feed is down. yt-dlp is asked about three."""
+        known, = self.follow("Bench Notes", earlier)
+        self.feed = {}
+        vids = [f"atOnce{n:05}" for n in range(len(ages))]
+        for vid, age in reversed([*zip(vids, ages)]):
+            self.upload(vid, age)
+            self.says(vid, timestamp=int(self.now - age * DAY))
+        self.refresh()
+        self.assertEqual(self.page(channel=self.listed["id"]), [*vids, known])
+        self.assertEqual(self.page(), [*vids[:3], known])
 
     def dates(self):
         with self.app.connect() as con:
@@ -108,11 +120,10 @@ class ChannelVideos(TubeCase):
 
     def test_a_missing_date_is_filled_at_the_next_refresh(self):
         self.follow("Bench Notes")
-        self.upload("freshUpload")
+        self.upload("freshUpload", None)
         self.says("freshUpload")
-        self.listed["entries"][0]["published"] = None
         self.refresh()
-        self.assertIsNone(self.card("freshUpload")["published"])
+        self.assertEqual(self.dates()["freshUpload"], (None, self.now - DAY, 1))
         self.listed["entries"][0]["published"] = self.now - 7200
         self.refresh()
         self.assertEqual(self.card("freshUpload")["published"], self.now - 7200)
@@ -161,6 +172,33 @@ class ChannelVideos(TubeCase):
         self.assertEqual(self.app.description(vids[1])["text"], "Plans")
         self.assertEqual(self.dates(), before)
 
+    def test_a_new_upload_stands_above_an_older_one_of_the_same_day(self):
+        earlier, = self.follow("Bench Notes", 0.4)
+        self.feed = {}
+        self.upload("freshUpload")
+        self.refresh()  # yt-dlp has no answer
+        self.assertEqual(self.page(channel=self.listed["id"]), ["freshUpload", earlier])
+
+    def test_five_uploads_of_one_day_keep_their_order(self):
+        self.come_at_once(0.06, 0.13, 0.16, 0.26, 0.37, earlier=0.4)
+
+    def test_a_rounded_date_does_not_lift_a_video_above_a_newer_one(self):
+        _, older = self.follow("Bench Notes", 1.25, 1.75, in_feed=1)
+        self.assertEqual(self.dates()[older], (self.now - DAY, self.now - 1.25 * DAY - 1, 1))
+
+    def test_a_video_that_is_public_again_stands_where_the_list_has_it(self):
+        self.follow("Bench Notes")
+        for vid in ("oldVideo001", "oldVideo002", "oldVideo003"):  # without a date they stand a day apart
+            self.upload(vid, None)
+        self.refresh()
+        self.upload("publicAgain", 400, place=1)
+        self.upload("noDateAgain", None, place=1)
+        self.refresh()
+        self.assertEqual(self.page(channel=self.listed["id"]),
+                         ["oldVideo003", "noDateAgain", "publicAgain", "oldVideo002", "oldVideo001"])
+        self.assertEqual([self.dates()[vid][1] for vid in ("noDateAgain", "publicAgain")],
+                         [self.now - 1.5 * DAY, self.now - 1.75 * DAY])
+
     def test_a_channel_keeps_its_order_when_an_exact_time_is_far_from_the_estimate(self):
         # Most uploads of this channel are Shorts, so its feed has only two videos.
         vids = self.follow("Bench Notes", 6, 12, 49, 56, 63, 70, in_feed=2)
@@ -197,19 +235,19 @@ class ChannelVideos(TubeCase):
         self.follow("Sea Stories", *range(1, 21), in_feed=0)
         self.follow("Bench Notes", 3.2, 4.2)
         before = self.dates()
-        self.upload("freshUpload")  # listed days after it came, the server was off
-        self.upload("premiere001")
-        self.says("freshUpload", timestamp=self.now - 3 * DAY)
+        self.upload("lateUpload1", 2.9)  # listed days after it came, the server was off
+        self.upload("freshUpload")
+        self.says("lateUpload1", timestamp=int(self.now - 2.9 * DAY))
         self.refresh()
         after = self.dates()
-        self.assertEqual(after.pop("premiere001"), (self.now - 7200, self.now - DAY, 1))
-        self.assertEqual(after.pop("freshUpload"), (self.now - 3 * DAY, self.now - 3 * DAY, 0))
+        self.assertEqual(after.pop("freshUpload"), (self.now - 7200, self.now - 7200, 1))
+        self.assertEqual(after.pop("lateUpload1"), (self.now - 2.9 * DAY, self.now - 2.9 * DAY, 0))
         self.assertEqual(after, before)
 
     def test_an_exact_time_newer_than_the_estimate_moves_nothing(self):
         self.follow("Bench Notes", 3.2, 4.2, 5.2, in_feed=1)
         before = self.dates()
-        self.upload("freshUpload")
+        self.upload("freshUpload", None)
         self.says("freshUpload", timestamp=self.now - 5400)
         self.refresh()
         after = self.dates()

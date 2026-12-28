@@ -76,8 +76,8 @@ class MoreOfItsChannel(TubeCase):
         return [v["vid"] for v in self.app.video(vid)["more"]]
 
     def test_first_the_next_upload_then_the_newest(self):
-        vids = self.follow("Bench Notes", *range(1, 11), in_feed=3)
-        self.follow("Daily Vlog", 0.5, 8.5)
+        vids = self.follow("Bench Notes", 1, 2, 3, 4, 5, 6, 7, 14, 21, 28, in_feed=3)
+        self.follow("Daily Vlog", 0.5, 17)
         self.assertEqual(self.more(vids[8]), [vids[7], *vids[:5]])
 
     def test_the_newest_upload_has_no_next_one(self):

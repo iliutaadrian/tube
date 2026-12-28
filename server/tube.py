@@ -388,7 +388,10 @@ class App:
                 elif old:
                     sort_key, approx = old["sort_key"], old["date_approx"]
                 else:
-                    sort_key, approx = last_key - DAY, 1
+                    sort_key, approx = min(e["published"] or last_key - DAY, last_key - 1), 1
+                    next_key = max((r["sort_key"] for r in existing.values() if r["sort_key"] < last_key), default=0)
+                    if sort_key <= next_key:  # listed above that one, whatever its rounded date says
+                        sort_key = (next_key + last_key) / 2
                 last_key = sort_key
                 con.execute(
                     "INSERT INTO sub_videos (vid, channel_id, title, duration, views, published, sort_key, date_approx) "

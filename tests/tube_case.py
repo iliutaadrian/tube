@@ -11,6 +11,14 @@ import tube
 DAY = 86400
 
 
+def rounded(age):
+    """An age in days as YouTube tells it: "2 hours ago" for 0.1, "3 weeks ago" from 21, "1 month ago" from 30."""
+    for unit in (365, 30, 7, 1, 1 / 24):
+        if age >= unit:
+            return age // unit * unit
+    return age
+
+
 def answer(prepared):
     """What a fake says. A prepared failure is raised."""
     if isinstance(prepared, Exception):
@@ -45,12 +53,12 @@ class TubeCase(unittest.TestCase):
 
     def follow(self, name, *ages, titles=None, in_feed=None):
         """Subscribe to a channel with an upload for each age in days, newest first. Returns their ids.
-        Its feed has exact dates for all of them, or for the first few."""
+        Its list has rounded dates, its feed the exact ones for all of them, or for the first few."""
         key = name.replace(" ", "")
         vids = [f"{key[:6]:-<6}{n:05}" for n in range(len(ages))]
         titles = titles or ["Dovetail jig, part " + vid for vid in vids]
         self.listed = {"id": f"UC{key:-<22}", "name": name, "entries": [
-            {"vid": vid, "title": title, "duration": 754, "published": int(self.now - age * DAY) // DAY * DAY}
+            {"vid": vid, "title": title, "duration": 754, "published": int(self.now - rounded(age) * DAY)}
             for vid, title, age in zip(vids, titles, ages)]}
         self.feed_has(vids[:in_feed], ages)
         self.app.subscribe(self.listed["id"])
