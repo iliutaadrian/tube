@@ -21,7 +21,7 @@ Config: tube.json next to this file, or the path in TUBE_CONFIG.
   POST   /api/state {"vid": ..., liked, later, watched, progress, duration, hidden}
   POST   /api/download {"vid": ...}        queue a download into the Plex folder (needs download_dir)
   GET    /api/download/<vid>               its status: queued, running, done or failed
-  GET    /api/description/<vid>            the uploader's description, fetched once then cached
+  GET    /api/description/<vid>            the uploader's description, from the channel feed or fetched once
   GET    /health                           liveness, no token
 
 Every /api route needs the app token (Authorization: Bearer <token>).
@@ -51,6 +51,7 @@ MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=ut
 PAGE = 48
 SHELF = 12
 REFRESH_WINDOW = 30  # newest videos listed per channel on a routine refresh
+DESCRIBE_AHEAD = 3  # newest videos per channel that yt-dlp describes when the feed did not
 DAY = 86400
 VID_RE = re.compile(r"[\w-]{11}")
 INTEREST_RESULTS = 30  # search results kept per interest
@@ -182,7 +183,9 @@ def ytdlp_download(ytdlp, vid, dest, tmp, height=720):
 
 def ytdlp_describe(ytdlp, vid):
     """The uploader's description plus upload date (YYYYMMDD) and views. No download."""
+    # Nothing is played here, so yt-dlp need not unlock the video formats: that is most of its work.
     out = subprocess.run([*ytdlp, "--skip-download", "--no-playlist", "--no-warnings",
+                          "--no-js-runtimes", "--extractor-args", "youtube:skip=hls,dash",
                           "--print", "%(.{description,upload_date,view_count})j",
                           "--", f"https://www.youtube.com/watch?v={vid}"], capture_output=True, text=True, timeout=120)
     if out.returncode != 0 or not out.stdout.strip():
@@ -191,7 +194,7 @@ def ytdlp_describe(ytdlp, vid):
 
 
 def fetch_rss(channel_id):
-    """Exact upload times and view counts for a channel's ~15 newest uploads: {vid: (ts, views)}."""
+    """Exact upload time, views and description of a channel's ~15 newest uploads: {vid: (ts, views, text)}."""
     req = urllib.request.Request(f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}",
                                  headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=30) as resp:
@@ -204,7 +207,8 @@ def fetch_rss(channel_id):
             continue
         stats = entry.find("media:group/media:community/media:statistics", RSS_NS)
         views = int(stats.get("views")) if stats is not None and (stats.get("views") or "").isdigit() else None
-        out[vid] = (int(datetime.fromisoformat(published).timestamp()), views)
+        text = entry.findtext("media:group/media:description", "", RSS_NS)
+        out[vid] = (int(datetime.fromisoformat(published).timestamp()), views, text)
     return out
 
 
@@ -280,6 +284,11 @@ class App:
             listing = self.list_channel(url, None if full else REFRESH_WINDOW)
             listing["id"] = channel_id
             self.store_listing(listing)
+            for entry in listing["entries"][:DESCRIBE_AHEAD]:
+                try:
+                    self.description(entry["vid"], ahead=True)
+                except HttpError as e:  # says nothing about the channel, and the next refresh asks again
+                    print(f"video {entry['vid']}: {e}", file=sys.stderr, flush=True)
             error = None
         except Exception as e:
             error = str(e)[-300:]
@@ -289,13 +298,14 @@ class App:
         return error
 
     def store_listing(self, listing):
-        """Upsert a newest-first listing. The feed gives exact dates for recent uploads; older ones
-        get an estimate that keeps the channel's own order."""
+        """Upsert a newest-first listing. The feed gives exact dates and descriptions for recent uploads;
+        older ones get a date estimate that keeps the channel's own order."""
         channel_id = listing["id"]
         try:
-            dated = self.rss(channel_id)
-        except Exception:
-            dated = {}
+            feed = self.rss(channel_id)
+        except Exception as e:  # YouTube's feed service can be down for hours
+            print(f"feed {channel_id} failed: {e}", file=sys.stderr, flush=True)
+            feed = {}
         with self.connect() as con:
             if not con.execute("SELECT 1 FROM channels WHERE id = ?", (channel_id,)).fetchone():
                 return
@@ -306,9 +316,12 @@ class App:
             for e in listing["entries"]:
                 old = existing.get(e["vid"])
                 published, views = old["published"] if old else None, old["views"] if old else None
-                if e["vid"] in dated:
-                    published, views = dated[e["vid"]]
+                if e["vid"] in feed:
+                    published, views, text = feed[e["vid"]]
                     sort_key, approx = float(published), 0
+                    if text:  # never let an empty feed text erase a stored description
+                        day = time.strftime("%Y%m%d", time.gmtime(published))
+                        self.store_description(con, e["vid"], text, day, views)
                 elif old:
                     sort_key, approx = old["sort_key"], old["date_approx"]
                 else:
@@ -587,8 +600,12 @@ class App:
             out["download"] = self.download_status(con, vid)
         return out
 
-    def description(self, vid):
-        """Fetched from YouTube on first view (a few seconds), then served from state.db."""
+    def store_description(self, con, vid, text, upload_date, views):
+        con.execute("INSERT OR REPLACE INTO descriptions VALUES (?,?,?,?,?)",
+                    (vid, text[:20000], upload_date, views, int(time.time())))
+
+    def description(self, vid, ahead=False):
+        """Served from state.db. The hourly refresh stores new uploads; the rest come from YouTube on first view."""
         sql = "SELECT text, upload_date, views FROM descriptions WHERE vid = ?"
         with self.connect() as con:
             row = con.execute(sql, (vid,)).fetchone()
@@ -599,11 +616,10 @@ class App:
                 info = self.describe(vid)
             except Exception as e:
                 raise HttpError(502, f"Could not read the description: {e}")
-            views = info.get("view_count")
+            views = None if ahead else info.get("view_count")  # fetched ahead, it is outdated by the first view
             with self.connect() as con:
-                con.execute("INSERT OR REPLACE INTO descriptions VALUES (?,?,?,?,?)",
-                            (vid, str(info.get("description") or "")[:20000], info.get("upload_date"),
-                             views if isinstance(views, int) else None, int(time.time())))
+                self.store_description(con, vid, str(info.get("description") or ""), info.get("upload_date"),
+                                       views if isinstance(views, int) else None)
                 row = con.execute(sql, (vid,)).fetchone()
         return {"text": row["text"], "upload_date": row["upload_date"], "views": row["views"]}
 
