@@ -9,6 +9,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import tube
 
 DAY = 86400
+# In memory, on a system that has such a folder: on a disk each test waits 100 ms for SQLite's commits.
+FOLDER = "/dev/shm" if os.path.isdir("/dev/shm") else None
 
 
 def rounded(age):
@@ -28,7 +30,7 @@ def answer(prepared):
 
 class TubeCase(unittest.TestCase):
     def setUp(self):
-        self.dir = tempfile.TemporaryDirectory()
+        self.dir = tempfile.TemporaryDirectory(dir=FOLDER)
         self.addCleanup(self.dir.cleanup)
         self.now = 1766966400  # 2025-12-29 00:00 UTC
         clock = mock.patch.object(tube.time, "time", lambda: self.now)
