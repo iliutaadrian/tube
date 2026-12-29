@@ -290,35 +290,48 @@ async function homePage(page) {
   page.draw();
 }
 
+const joined = (videos, more) => {
+  const have = new Set(videos.map((v) => v.vid));  // a video that came or was played since moves the list on, so one can come again
+  return [...videos, ...more.filter((v) => !have.has(v.vid))];
+};
+
+// The "Show more" button of a page. `grow` loads the next videos, and the button says how that goes.
+function moreButton(page, grow) {
+  let words = "Show more";
+  return {
+    html: () => `<button class="btn more"${words === "Loading…" ? ' aria-disabled="true"' : ""}>${words}</button>`,
+    async press() {
+      if (words === "Loading…") return;
+      words = "Loading…";
+      page.draw();
+      try {
+        await grow();
+        words = "Show more";
+      } catch {
+        words = "Could not load. Try again";
+      }
+      page.draw();
+    },
+  };
+}
+
 // The videos of a list, below its head. It grows only when asked: one "Show more" button, no endless scroll.
 function drawList(page, head, { path, kind, empty }, { videos, next }) {
-  let more = "Show more";
+  const more = moreButton(page, async () => {
+    const gone = page.videos.length - held(page.videos, kind).length;  // the server's list is shorter by these
+    const data = await api(`${path}&offset=${next - gone}`);
+    page.videos = joined(page.videos, data.videos);
+    next = data.next === null ? null : data.next + gone;
+  });
   page.root.innerHTML = head + "<div></div>";
   page.videos = videos;
   page.draw = () => {
     const cards = held(page.videos, kind);
     const grids = !byDay(kind) ? gridHtml(cards, kind)
       : [...Map.groupBy(cards, (v) => dayGroup(v.seen_at))].map(([day, some]) => `<h2 class="day">${day}</h2>${gridHtml(some, kind)}`).join("");
-    fill(page.root.lastChild, next === null
-      ? (cards.length ? grids : `<p class="empty">${empty}</p>`)
-      : `${grids}<button class="btn more"${more === "Loading…" ? ' aria-disabled="true"' : ""}>${more}</button>`);
+    fill(page.root.lastChild, next === null ? (cards.length ? grids : `<p class="empty">${empty}</p>`) : grids + more.html());
   };
-  page.root.addEventListener("click", async (e) => {
-    if (more === "Loading…" || !e.target.closest(".more")) return;
-    more = "Loading…";
-    page.draw();
-    const gone = page.videos.length - held(page.videos, kind).length;  // the server's list is shorter by these
-    try {
-      const data = await api(`${path}&offset=${next - gone}`);
-      const have = new Set(page.videos.map((v) => v.vid));  // a video played since moves the list on, so one can come again
-      page.videos = [...page.videos, ...data.videos.filter((v) => !have.has(v.vid))];
-      next = data.next === null ? null : data.next + gone;
-      more = "Show more";
-    } catch {
-      more = "Could not load. Try again";
-    }
-    page.draw();
-  });
+  page.root.addEventListener("click", (e) => { if (e.target.closest(".more")) more.press(); });
   page.draw();
 }
 
@@ -425,9 +438,14 @@ async function searchPage(page) {
   const asked = api("search?" + query).then(
     ({ youtube, error }) => ({ youtube, problem: error && "YouTube did not answer this search.", said: error }),
     (err) => ({ youtube: [], problem: err.message }));
-  const { subs } = await api("search?in=channels&" + query);
-  let answer = null, all = false;
-  page.videos = subs;
+  const own = "search?in=channels&" + query;
+  let { subs, next } = await api(own), answer = null;
+  let folded = Math.max(0, subs.length - 4);  // the ones behind the button, already here
+  const more = moreButton(page, async () => {
+    const data = await api(`${own}&offset=${next}`);
+    subs = joined(subs, data.subs);
+    next = data.next;
+  });
   page.root.innerHTML = `<h1 class="sr">Results for ${esc(q)}</h1><div></div><div></div>`;
   const youtubeHtml = (above) => {
     if (!answer) return sectionHtml("YouTube", waitHtml("Searching YouTube, a few seconds…"));
@@ -438,19 +456,21 @@ async function searchPage(page) {
     return shelfHtml("YouTube", answer.youtube.filter((v) => !above.includes(v.vid)), "youtube");
   };
   page.draw = () => {
-    const own = all ? subs : subs.slice(0, 4);
-    fill(page.root.children[1], shelfHtml("Your channels", own, "own")
-      + (own.length < subs.length ? `<button class="btn more" style="margin:-12px auto 32px">Show all ${subs.length}</button>` : ""));
-    fill(page.root.children[2], youtubeHtml(own.map((v) => v.vid)));
+    page.videos = [...subs, ...(answer?.youtube || [])];
+    const above = subs.slice(0, subs.length - folded);
+    fill(page.root.children[1], shelfHtml("Your channels", above, "own")
+      + (folded ? `<button class="btn more">Show ${folded} more</button>` : next === null ? "" : more.html()));
+    fill(page.root.children[2], youtubeHtml(above.map((v) => v.vid)));
   };
   page.root.addEventListener("click", (e) => {
-    if (e.target.closest(".more")) { all = true; page.draw(); }
+    if (e.target.closest(".more")) {
+      if (folded) { folded = 0; page.draw(); } else more.press();
+    }
     // Words are remembered once they led somewhere, so a typing mistake never is.
     if (e.target.closest('a[href^="#/watch/"]')) api("searches", { method: "POST", body: { q } }).then(setSearches, () => {});
   });
   page.draw();
   answer = await asked;
-  page.videos = [...subs, ...answer.youtube];
   page.draw();
 }
 

@@ -55,6 +55,18 @@ class OwnChannels(TubeCase):
         daily = self.follow("Daily Vlog", *[n / 10 for n in range(25)], titles=[f"Clock {n}" for n in range(25)])
         self.assertEqual(self.found("clock"), daily[:21] + [self.clock] + daily[21:23])
 
+    def test_the_older_ones_come_on_request(self):
+        """`next` leads through all of them, and is null where they end: with 81, and with exactly as many as fit."""
+        for channel, uploads, batches in (("Daily Vlog", 81, [24, 24, 24, 9]), ("Sea Stories", 48, [24, 24])):
+            word = channel.split()[0]
+            vids = self.follow(channel, *[n / 10 for n in range(uploads)], titles=["Low tide"] * uploads)
+            answers, offset = [], 0
+            while offset is not None:
+                answers.append(self.app.search({"q": word, "in": "channels", "offset": str(offset)}))
+                offset = answers[-1]["next"]
+            self.assertEqual([len(answer["subs"]) for answer in answers], batches)
+            self.assertEqual([v["vid"] for answer in answers for v in answer["subs"]], vids)
+
     def test_newest_first_by_the_date_on_the_card(self):
         vids = self.follow("Sea Stories", 4, 5, 6, 7, titles=["Clock"] * 4)
         with self.app.connect() as con:
@@ -69,7 +81,7 @@ class OwnChannels(TubeCase):
         self.searched.clear()
         answer = self.app.search({"q": "clock", "in": "channels"})
         self.assertEqual([v["vid"] for v in answer.pop("subs")], [self.clock])
-        self.assertEqual((answer, self.searched), ({"youtube": [], "error": None}, []))
+        self.assertEqual((answer, self.searched), ({"next": None, "youtube": [], "error": None}, []))
 
 
 class Everywhere(TubeCase):
@@ -89,7 +101,7 @@ class Everywhere(TubeCase):
                          ([clock], [], "HTTP Error 503: Service Unavailable"))
 
     def test_no_words_ask_nothing(self):
-        self.assertEqual(self.app.search({"q": "   "}), {"subs": [], "youtube": [], "error": None})
+        self.assertEqual(self.app.search({"q": "   "}), {"subs": [], "next": None, "youtube": [], "error": None})
         self.assertEqual(self.searched, [])
 
 

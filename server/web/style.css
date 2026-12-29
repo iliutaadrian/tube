@@ -90,6 +90,7 @@ main { margin: var(--top) 0 0 var(--rail); padding: 28px var(--side) 72px; outli
 .btn.remove { color: var(--pink); }
 .btn[aria-disabled] { cursor: default; color: var(--muted); }
 .more { display: flex; margin: 28px auto 0; min-width: 200px; }
+.shelf + .more { margin: -12px auto 32px; }
 
 .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 24px; }
 .chip {

@@ -16,7 +16,7 @@ Config: tube.json next to this file, or the path in TUBE_CONFIG.
   DELETE /api/interests/<id>               remove an interest
   GET    /api/foryou?interest=&offset=     the interests' search results, blended
   GET    /api/search?q=                    your channels plus a live YouTube search
-  GET    /api/search?q=&in=channels        only your channels, at once
+  GET    /api/search?q=&in=channels&offset=  only your channels, at once
   GET    /api/searches                     your remembered searches, the 6 newest
   POST   /api/searches {"q": ...}          remember one
   DELETE /api/searches?q=                  forget one
@@ -65,6 +65,7 @@ VID_RE = re.compile(r"[\w-]{11}")
 CHANNEL_RE = re.compile(r"UC[\w-]{22}")
 INTEREST_RESULTS = 30  # search results kept per interest
 SEARCH_RESULTS = 20
+OWN_RESULTS = 24        # of your own channels, in one answer
 MIN_SECONDS = 90        # shorter results are Shorts or teasers
 RSS_NS = {"a": "http://www.w3.org/2005/Atom", "yt": "http://www.youtube.com/xml/schemas/2015",
           "media": "http://search.yahoo.com/mrss/"}
@@ -668,19 +669,21 @@ class App:
                 error = str(e) or "Search failed"
         with self.connect() as con:
             self.store_found(con, entries)
-            return {"subs": self.search_channels(con, text), "youtube": self.cards(con, [e["vid"] for e in entries]),
+            subs, following = self.search_channels(con, text, int_arg(q, "offset"))
+            return {"subs": subs, "next": following, "youtube": self.cards(con, [e["vid"] for e in entries]),
                     "error": error}
 
-    def search_channels(self, con, text):
-        """Every typed word begins a word of the title or of the channel's name."""
+    def search_channels(self, con, text, offset):
+        """Every typed word begins a word of the title or of the channel's name. With the offset of the older ones."""
         words = fold(text).split()
         if not words:
-            return []
+            return [], None
         every = " AND ".join(["instr(fold(v.title || ' ' || c.name), ?) > 0"] * len(words))
         # By the date on the card: an estimated sort_key is only good within its channel.
-        return [sub_card(r) for r in con.execute(
-            f"{SUB_SELECT} WHERE {every} ORDER BY COALESCE(v.published, v.sort_key) DESC, v.sort_key DESC LIMIT 24",
-            [" " + word for word in words])]
+        rows = con.execute(
+            f"{SUB_SELECT} WHERE {every} ORDER BY COALESCE(v.published, v.sort_key) DESC, v.sort_key DESC LIMIT ? OFFSET ?",
+            [*(" " + word for word in words), OWN_RESULTS + 1, offset]).fetchall()
+        return [sub_card(r) for r in rows[:OWN_RESULTS]], offset + OWN_RESULTS if len(rows) > OWN_RESULTS else None
 
     def searches(self):
         with self.connect() as con:
