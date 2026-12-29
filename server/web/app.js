@@ -412,6 +412,7 @@ async function editPage(page, group) {
     e.preventDefault();
     const [input, button] = e.target.children;
     if (button.ariaDisabled) return;
+    button.focus();  // off the field, or the phone's keyboard covers the answer
     button.ariaDisabled = "true";
     button.textContent = group.busy;
     try {
