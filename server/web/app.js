@@ -11,6 +11,7 @@ const veil = document.getElementById("veil");
 const noteBox = document.getElementById("note");
 const TOKEN_KEY = "tube.token";
 
+// A button that waits is aria-disabled, never disabled: that would take the keyboard's place from it.
 const icon = (name) => `<svg class="icon" aria-hidden="true"><use href="#i-${name}"/></svg>`;
 const waitHtml = (words) => `<p class="wait" role="status">${words}</p>`;
 const headHtml = (title, button = "") => `<div class="head"><h1>${esc(title)}</h1>${button}</div>`;
@@ -266,12 +267,17 @@ function shelfHtml(title, videos, kind, link) {
   return cards.length ? sectionHtml(title, gridHtml(cards, kind), link) : "";
 }
 
+// The keyboard goes from "Undo", which is gone, to the card that came back.
+function putBack(vid, list) {
+  setState(vid, list.back).then(() => view.querySelector(`.card[data-vid="${vid}"]:has(.x) h3 a`)?.focus({ preventScroll: true }), fail);
+}
+
 view.addEventListener("click", (e) => {
   if (e.target.closest("[data-again]")) go(here());
   const button = e.target.closest("[data-later], [data-off]");
   if (!button) return;
   const { vid } = button.closest(".card").dataset, list = BY_STATE[button.dataset.off];
-  if (list) setState(vid, list.off).then(() => note("Removed", "Undo", () => setState(vid, list.back).catch(fail)), fail);
+  if (list) setState(vid, list.off).then(() => note("Removed", "Undo", () => putBack(vid, list)), fail);
   else setState(vid, { later: button.ariaPressed !== "true" }).catch(fail);
 });
 
@@ -295,10 +301,10 @@ function drawList(page, head, { path, kind, empty }, { videos, next }) {
       : [...Map.groupBy(cards, (v) => dayGroup(v.seen_at))].map(([day, some]) => `<h2 class="day">${day}</h2>${gridHtml(some, kind)}`).join("");
     fill(page.root.lastChild, next === null
       ? (cards.length ? grids : `<p class="empty">${empty}</p>`)
-      : `${grids}<button class="btn more"${more === "Loading…" ? " disabled" : ""}>${more}</button>`);
+      : `${grids}<button class="btn more"${more === "Loading…" ? ' aria-disabled="true"' : ""}>${more}</button>`);
   };
   page.root.addEventListener("click", async (e) => {
-    if (!e.target.closest(".more")) return;
+    if (more === "Loading…" || !e.target.closest(".more")) return;
     more = "Loading…";
     page.draw();
     const gone = page.videos.length - held(page.videos, kind).length;  // the server's list is shorter by these
@@ -392,14 +398,15 @@ async function editPage(page, group) {
   page.root.querySelector("form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const [input, button] = e.target.children;
-    button.disabled = true;
+    if (button.ariaDisabled) return;
+    button.ariaDisabled = "true";
     button.textContent = group.busy;
     try {
       const added = await api(group.api, { method: "POST", body: { [group.field]: input.value } });
       note(`${added.name} added${added.videos ? ", " + many(added.videos, "video") : ""}`);
       changed();
     } catch (err) { fail(err); }
-    button.disabled = false;
+    button.ariaDisabled = null;
     button.textContent = "Add";
   });
   page.root.addEventListener("click", async (e) => {
@@ -518,7 +525,7 @@ async function watchPage(page) {
     fill(part(".tiles"), tileHtml("later", v.later ? "Saved" : "Watch later", pressed(v.later))
       + tileHtml("watched", v.watched ? "Watched" : "Mark watched", pressed(v.watched))
       + (download.enabled ? tileHtml("download", DOWNLOAD[job.status] || "Download",
-        job.status === "done" ? "disabled " + pressed(true) : isBusy(job) ? "disabled" : "") : "")
+        job.status === "done" ? 'aria-disabled="true" ' + pressed(true) : isBusy(job) ? 'aria-disabled="true"' : "") : "")
       + tileHtml("more", "More", `aria-expanded="${!part("#more").hidden}" aria-controls="more"`));
     fill(part(".note-line"), [job.status === "failed" && esc(job.error),
       job.ahead && `${many(job.ahead, "other download")} ${job.ahead > 1 ? "go" : "goes"} first.`,
@@ -578,8 +585,11 @@ async function watchPage(page) {
   };
   page.root.addEventListener("click", (e) => {
     if (e.detail) e.target.closest("a, button, summary")?.blur();  // a mouse press, or Space would press it again
-    const button = e.target.closest("[data-do]");
-    if (button) actions[button.dataset.do](button.dataset);
+    const button = e.target.closest("[data-do]:not([aria-disabled])");
+    if (!button) return;
+    actions[button.dataset.do](button.dataset);
+    // "Start over" and "Watch again" go with their press. From here Tab leads to the video page, Space to the player.
+    if (!e.detail && document.activeElement === document.body) view.focus({ preventScroll: true });
   });
 
   setJob(vid, download);

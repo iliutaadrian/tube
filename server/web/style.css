@@ -88,7 +88,7 @@ main { margin: var(--top) 0 0 var(--rail); padding: 28px var(--side) 72px; outli
 .btn.main { background: var(--text); border-color: var(--text); color: var(--bg); }
 .btn.quiet { background: none; border-color: transparent; }
 .btn.remove { color: var(--pink); }
-.btn:disabled { cursor: default; color: var(--muted); }
+.btn[aria-disabled] { cursor: default; color: var(--muted); }
 .more { display: flex; margin: 28px auto 0; min-width: 200px; }
 
 .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 24px; }
@@ -170,7 +170,7 @@ main { margin: var(--top) 0 0 var(--rail); padding: 28px var(--side) 72px; outli
   border: 1px solid var(--line); border-radius: 12px; background: var(--panel); font-size: 14px; line-height: 18px; text-align: center;
 }
 .tile[aria-pressed="true"], .tile[aria-expanded="true"] { background: var(--raised); }
-.tile:disabled { cursor: default; }
+.tile[aria-disabled] { cursor: default; }
 .note-line { margin: 0 0 12px; }
 .note-line:empty { display: none; }
 .watch > .rows, .watch > details { max-width: 640px; margin-bottom: 12px; }
@@ -196,7 +196,7 @@ details .rows { border-width: 1px 0 0; border-radius: 0; background: none; }
 .note button { flex: none; min-height: 44px; padding: 0 12px; border: 0; background: none; color: var(--blue); font-weight: 600; }
 
 @media (hover: hover) {
-  .nav > :hover, .row:is(a, button):hover, .recent .row:hover, .btn:not(:disabled, .main):hover, .chip:not([aria-current]):hover, .tile:not(:disabled):hover, summary:hover, .x:hover { background: var(--raised); }
+  .nav > :hover, .row:is(a, button):hover, .recent .row:hover, .btn:not([aria-disabled], .main):hover, .chip:not([aria-current]):hover, .tile:not([aria-disabled]):hover, summary:hover, .x:hover { background: var(--raised); }
   .shelf-head > a:hover, .meta a:hover, .x:hover { color: var(--text); }
   .card h3 a:hover, .link:hover { text-decoration: underline; }
 }
