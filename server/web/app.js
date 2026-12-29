@@ -403,9 +403,9 @@ async function editPage(page, group) {
       <button class="btn remove" data-id="${esc(g.id)}">Remove</button></div>`).join("")}</div>`
       : `<p class="empty">No ${group.api} yet.</p>`}</div>`;
 
-  const changed = () => {
-    // Back would show these with the old names.
-    for (const [key, list] of kept) if (list.route.tab === page.route.tab && list !== shown) kept.delete(key);
+  // Back would show the lists of these tabs as they were.
+  const changed = (...tabs) => {
+    for (const [key, list] of kept) if (tabs.includes(list.route.tab) && list !== shown) kept.delete(key);
     if (page === shown) refresh(page);
   };
   page.root.querySelector("form").addEventListener("submit", async (e) => {
@@ -418,7 +418,7 @@ async function editPage(page, group) {
     try {
       const added = await api(group.api, { method: "POST", body: { [group.field]: input.value } });
       note(`${added.name} added${added.videos ? ", " + many(added.videos, "video") : ""}`);
-      changed();
+      changed(page.route.tab);
     } catch (err) { fail(err); }
     button.ariaDisabled = null;
     button.textContent = "Add";
@@ -426,7 +426,10 @@ async function editPage(page, group) {
   page.root.addEventListener("click", async (e) => {
     const { id } = e.target.closest(".remove")?.dataset || {};
     if (!id || !confirm(group.ask(all.find((g) => String(g.id) === id).name))) return;
-    try { await api(`${group.api}/${encodeURIComponent(id)}`, { method: "DELETE" }); changed(); } catch (err) { fail(err); }
+    try {
+      await api(`${group.api}/${encodeURIComponent(id)}`, { method: "DELETE" });
+      changed(page.route.tab, group === CHANNELS && "search");  // a search goes on by offset, and would skip matches
+    } catch (err) { fail(err); }
   });
 }
 
