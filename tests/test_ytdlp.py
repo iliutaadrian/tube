@@ -12,6 +12,9 @@ BOT_WALL = ("Sign in to confirm you're not a bot. Use --cookies-from-browser or 
             "https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies  "
             "for tips on effectively exporting YouTube cookies")
 
+TRACE = ("Traceback (most recent call last):\n"
+         + '  File "/usr/lib/python3/site-packages/yt_dlp/YoutubeDL.py", line 1650, in wrapper\n    return func(self, *args)\n' * 8)
+
 
 def python(code):
     return [sys.executable, "-c", code]
@@ -44,13 +47,22 @@ class Run(unittest.TestCase):
         self.assertEqual(self.failure(python("import sys; sys.exit('yt-dlp: error: no such option: --flat')")),
                          "yt-dlp: error: no such option: --flat")
 
-    def test_a_crash_keeps_its_end(self):
+    def test_a_crash_says_its_last_line(self):
         """yt-dlp stops with a traceback now and then: the reason stands in its last line."""
-        frame = '  File "/usr/lib/python3/site-packages/yt_dlp/YoutubeDL.py", line 1650, in wrapper\n    return func(self, *args)\n'
-        last = "OSError: [Errno 30] Read-only file system: '/home/bench/.cache/yt-dlp'"
-        crash = "Traceback (most recent call last):\n" + frame * 8 + last
-        reason = self.failure(python(f"import sys; sys.exit({crash!r})"))
-        self.assertEqual((reason, len(reason)), (crash[-300:], 300))
+        for last, told in (("OSError: [Errno 30] Read-only file system: '/tmp/bench'",) * 2, ("ValueError: " + "ab" * 200, "ValueError: " + "ab" * 144)):
+            self.assertEqual(self.failure(python(f"import sys; sys.exit({TRACE + last!r})")), told)
+
+    def test_a_warning_is_no_reason(self):
+        for said in ("WARNING: [youtube] token bench-secret-77 was refused", "KeyError: 'title'\n  WARNING: token bench-secret-77 was refused"):
+            self.assertEqual(self.failure(python(f"import sys; sys.exit({said!r})")), "yt-dlp failed")
+
+    def test_a_crash_about_cookies_is_not_quoted(self):
+        """Its last line can hold a line of the cookie file, also when only the lines above it say so."""
+        for said in ("http.cookiejar.LoadError: invalid Netscape format cookies file: '.youtube.com SID bench-secret-77'",
+                     "WARNING: skipping Cookie file entry\nKeyError: 'bench-secret-77'",
+                     TRACE + '  File "yt_dlp/cookies.py", line 1310, in prepare_line\nValueError: bad number: \'bench-secret-77\''):
+            self.assertEqual(self.failure(python(f"import sys; sys.exit({said!r})")),
+                             "yt-dlp failed. Its message is about cookies, so it is not shown here")
 
     def test_no_output_is_a_failure(self):
         self.assertEqual(self.failure(python("print()")), "yt-dlp failed")

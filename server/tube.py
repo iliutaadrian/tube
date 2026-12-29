@@ -164,11 +164,18 @@ def run_ytdlp(cmd, timeout):
         raise RuntimeError(f"YouTube did not answer in {timeout} seconds") from None
     text = out.stdout.strip()
     if out.returncode != 0 or not text:
-        _, told, reason = out.stderr.strip().rpartition("ERROR:")
+        said = out.stderr.strip()
+        _, told, reason = said.rpartition("ERROR:")
+        if not told:
+            # A crash: a traceback, with the reason in its last line. It can quote the cookie file.
+            if "cookie" in said.lower():
+                raise RuntimeError("yt-dlp failed. Its message is about cookies, so it is not shown here")
+            reason = said.rpartition("\n")[2]
+            if "WARNING:" in reason:
+                reason = ""
         # "[youtube] dQw4w9WgXcQ: Private video", or with the id of a channel instead of a video
         reason = re.sub(rf"^\[[^\]]+\] (({VID_RE.pattern}|{CHANNEL_RE.pattern}): )?", "", reason.strip())
-        # Without "ERROR:" it is a crash: a traceback, with the reason in its last line.
-        raise RuntimeError((reason[:300] if told else reason[-300:]) or "yt-dlp failed")
+        raise RuntimeError(reason[:300] or "yt-dlp failed")
     return text
 
 
