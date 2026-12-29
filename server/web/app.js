@@ -661,6 +661,7 @@ function playback(box, v, { report, ended, refused }) {
     const at = player.getCurrentTime(), total = player.getDuration(), vid = videoIn(player.getVideoUrl());
     if (total && at >= 5 && (!vid || vid === v.vid)) report(at, total);  // M can open another video inside the frame
   };
+  const playing = () => { begun = true; ticker ??= setInterval(tell, 15000); };
   const rest = () => { clearInterval(ticker); ticker = null; };
   const stop = () => {
     rest();
@@ -688,10 +689,12 @@ function playback(box, v, { report, ended, refused }) {
       player.setOption("captions", "track", {});
     };
     player = new YT.Player("frame", { events: {
+      // M can press play before the script is there, and YouTube tells only changes.
+      onReady: ({ target }) => { if (target.getPlayerState() === YT.PlayerState.PLAYING) playing(); },
       onApiChange: captionsOff,
       onError: (e) => { stop(); refused(e.data); },
       onStateChange: ({ data }) => {
-        if (data === YT.PlayerState.PLAYING) { begun = true; ticker ??= setInterval(tell, 15000); }
+        if (data === YT.PlayerState.PLAYING) playing();
         if (data === YT.PlayerState.PAUSED) { rest(); tell(); }
         if (data === YT.PlayerState.ENDED) { tell(); stop(); ended(); }
       },
