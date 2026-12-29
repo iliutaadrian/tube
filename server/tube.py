@@ -170,11 +170,10 @@ def run_ytdlp(cmd, timeout):
             # A crash: a traceback, with the reason in its last line. It can quote the cookie file.
             if "cookie" in said.lower():
                 raise RuntimeError("yt-dlp failed. Its message is about cookies, so it is not shown here")
-            reason = said.rpartition("\n")[2]
-            if "WARNING:" in reason:
-                reason = ""
+            last = said.rpartition("\n")[2]
+            reason = "" if "WARNING:" in last else last
         # "[youtube] dQw4w9WgXcQ: Private video", or with the id of a channel instead of a video
-        reason = re.sub(rf"^\[[^\]]+\] (({VID_RE.pattern}|{CHANNEL_RE.pattern}): )?", "", reason.strip())
+        reason = re.sub(rf"^\[[^\]]+\] (({VID_RE.pattern}|{CHANNEL_RE.pattern}): )?", "", reason.partition("\n")[0].strip())
         raise RuntimeError(reason[:300] or "yt-dlp failed")
     return text
 

@@ -56,6 +56,12 @@ class Run(unittest.TestCase):
         for said in ("WARNING: [youtube] token bench-secret-77 was refused", "KeyError: 'title'\n  WARNING: token bench-secret-77 was refused"):
             self.assertEqual(self.failure(python(f"import sys; sys.exit({said!r})")), "yt-dlp failed")
 
+    def test_only_the_line_of_the_error_is_told(self):
+        for after in ("WARNING: skipping cookie file entry: 'bench-secret-77'", TRACE + "KeyError: 'bench-secret-77'"):
+            said = "ERROR: [youtube] dQw4w9WgXcQ: Private video\n" + after
+            self.assertEqual(self.failure(python(f"import sys; sys.exit({said!r})")), "Private video")
+        self.assertEqual(self.failure(python("import sys; sys.exit('ERROR: \\nWARNING: bench-secret-77')")), "yt-dlp failed")
+
     def test_a_crash_about_cookies_is_not_quoted(self):
         """Its last line can hold a line of the cookie file, also when only the lines above it say so."""
         for said in ("http.cookiejar.LoadError: invalid Netscape format cookies file: '.youtube.com SID bench-secret-77'",
