@@ -267,9 +267,14 @@ function shelfHtml(title, videos, kind, link) {
   return cards.length ? sectionHtml(title, gridHtml(cards, kind), link) : "";
 }
 
+// Gives the keyboard a place when its button went away, not when M has moved on with it.
+function catchFocus(el) {
+  if (document.activeElement === document.body) el?.focus({ preventScroll: true });
+}
+
 // The keyboard goes from "Undo", which is gone, to the card that came back.
 function putBack(vid, list) {
-  setState(vid, list.back).then(() => view.querySelector(`.card[data-vid="${vid}"]:has(.x) h3 a`)?.focus({ preventScroll: true }), fail);
+  setState(vid, list.back).then(() => catchFocus(view.querySelector(`.card[data-vid="${vid}"]:has(.x) h3 a`)), fail);
 }
 
 view.addEventListener("click", (e) => {
@@ -613,7 +618,7 @@ async function watchPage(page) {
     if (!button) return;
     actions[button.dataset.do](button.dataset);
     // "Start over" and "Watch again" go with their press. From here Tab leads to the video page, Space to the player.
-    if (!e.detail && document.activeElement === document.body) view.focus({ preventScroll: true });
+    if (!e.detail) catchFocus(view);
   });
 
   setJob(vid, download);
