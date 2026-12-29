@@ -633,7 +633,7 @@ class App:
                 f"WHERE v.date_approx = 0 AND v.sort_key > ? AND {UNOPENED}) "
                 "WHERE nth <= 2 ORDER BY sort_key DESC LIMIT ?", (since, 2 * SHELF))]), "#/subs")
             saved = self.cards(con, [r["vid"] for r in con.execute(
-                "SELECT vid FROM state WHERE later = 1 ORDER BY updated_at DESC")])
+                "SELECT vid FROM state WHERE later = 1 AND hidden = 0 ORDER BY updated_at DESC")])
             add("later", "Watch later", [card for card in saved if card not in started][:SHELF], "#/later")
             add("foryou", "For you", self.cards(con, self.for_you_vids(con)[:SHELF]), "#/foryou")
         return {"shelves": shelves}

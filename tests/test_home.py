@@ -102,6 +102,22 @@ class WatchLater(TubeCase):
         self.save(*vids)
         self.assertEqual(self.shelf("later"), ["savedOne004", "savedOne003", "savedOne002", "savedOne001"])
 
+    def test_a_video_removed_from_home_stays_only_on_the_watch_later_page(self):
+        vids = [f"savedOne{n:03}" for n in range(5)]
+        self.find(*vids)
+        self.save(*vids)
+        self.app.set_state({"vid": "savedOne003", "hidden": True})
+        self.assertEqual(self.shelf("later"), ["savedOne004", "savedOne002", "savedOne001", "savedOne000"])
+        self.assertEqual(sorted(self.list("later")), vids)
+
+    def test_a_started_video_removed_from_home_does_not_move_to_watch_later(self):
+        self.find("startedOne1", "savedOne001")
+        self.save("startedOne1", "savedOne001")
+        self.play("startedOne1", 612)
+        self.app.set_state({"vid": "startedOne1", "hidden": True})
+        self.assertEqual(self.shelf("continue"), [])
+        self.assertEqual(self.shelf("later"), ["savedOne001"])
+
     def test_a_video_stands_only_under_continue_watching(self):
         vids = ["startedOne1", "savedOne001", "savedOne002", "savedOne003", "savedOne004"]
         self.find(*vids)
