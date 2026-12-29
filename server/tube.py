@@ -148,7 +148,7 @@ def channel_url(text):
                      r"|@[\w.%-]{1,90}|c/[\w.%-]{1,90}|user/[\w.%-]{1,90})(?:[/?#].*)?", text)
     if m:
         return f"https://www.youtube.com/{m.group(1)}/videos"
-    raise HttpError(400, "Give a YouTube channel URL, an @handle or a UC... channel id")
+    raise HttpError(400, "That is not the address or @name of a channel")
 
 
 # Many videos in one request. YouTube tells their age rounded ("3 weeks ago"), yt-dlp turns that into a timestamp.

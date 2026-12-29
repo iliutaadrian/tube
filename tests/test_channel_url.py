@@ -18,7 +18,8 @@ class ChannelUrl(unittest.TestCase):
                       f"https://www.youtube.com/channel/{CHANNEL[:-1]}", f"https://example.com/channel/{CHANNEL}"):
             with self.assertRaises(tube.HttpError) as caught:
                 tube.channel_url(typed)
-            self.assertEqual(caught.exception.status, 400)
+            self.assertEqual((caught.exception.status, str(caught.exception)),
+                             (400, "That is not the address or @name of a channel"))
 
 
 if __name__ == "__main__":
