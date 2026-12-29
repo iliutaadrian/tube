@@ -408,8 +408,9 @@ async function editPage(page, group) {
       <button class="btn remove" data-id="${esc(g.id)}">Remove</button></div>`).join("")}</div>`
       : `<p class="empty">No ${group.api} yet.</p>`}</div>`;
 
-  // Back would show the lists of these tabs as they were.
-  const changed = (...tabs) => {
+  // Back would show these lists as they were. A search of the channels goes on by offset, and would skip matches.
+  const tabs = [page.route.tab, group === CHANNELS && "search"];
+  const changed = () => {
     for (const [key, list] of kept) if (tabs.includes(list.route.tab) && list !== shown) kept.delete(key);
     if (page === shown) refresh(page);
   };
@@ -423,7 +424,7 @@ async function editPage(page, group) {
     try {
       const added = await api(group.api, { method: "POST", body: { [group.field]: input.value } });
       note(`${added.name} added${added.videos ? ", " + many(added.videos, "video") : ""}`);
-      changed(page.route.tab);
+      changed();
     } catch (err) { fail(err); }
     button.ariaDisabled = null;
     button.textContent = "Add";
@@ -433,7 +434,7 @@ async function editPage(page, group) {
     if (!id || !confirm(group.ask(all.find((g) => String(g.id) === id).name))) return;
     try {
       await api(`${group.api}/${encodeURIComponent(id)}`, { method: "DELETE" });
-      changed(page.route.tab, group === CHANNELS && "search");  // a search goes on by offset, and would skip matches
+      changed();
     } catch (err) { fail(err); }
   });
 }
