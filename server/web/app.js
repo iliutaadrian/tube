@@ -376,6 +376,7 @@ async function editPage(page, group) {
   const { [group.api]: all } = await api(group.api);
   const checked = ago(Math.min(...all.map((g) => g.refreshed_at)));
   page.root.innerHTML = `<div class="narrow">${headHtml(page.name)}
+    <div class="chips">${chipHtml("#/channels", "Channels", group === CHANNELS)}${chipHtml("#/interests", "Interests", group === INTERESTS)}</div>
     <form class="add"><input placeholder="${group.hint}" aria-label="${group.label}" autocomplete="off"><button class="btn">Add</button></form>
     ${all.length ? `<p class="meta" style="margin-bottom:12px">${many(all.length, group.one)}${checked && `, ${group.checked} ${checked}`}</p>
     <div class="rows">${all.map((g) => `<div class="row"><a class="grow" href="${group.link}/${esc(g.id)}"><strong>${esc(g.name)}</strong>
