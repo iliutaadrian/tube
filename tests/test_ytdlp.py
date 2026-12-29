@@ -70,6 +70,13 @@ class Run(unittest.TestCase):
             self.assertEqual(self.failure(python(f"import sys; sys.exit({said!r})")),
                              "yt-dlp failed. Its message is about cookies, so it is not shown here")
 
+    def test_an_error_about_the_cookies_file_is_not_quoted(self):
+        """yt-dlp repeats the whole line of the file that it cannot read."""
+        line = ".example.test\tFALSE\t/\tTRUE\t1900000000\tSID\tbench-secret-77"
+        said = f"ERROR: invalid Netscape format cookies file '/bench/jar.txt': {line!r}"
+        self.assertEqual(self.failure(python(f"import sys; sys.exit({said!r})")),
+                         "yt-dlp failed. Its message is about cookies, so it is not shown here")
+
     def test_no_output_is_a_failure(self):
         self.assertEqual(self.failure(python("print()")), "yt-dlp failed")
 

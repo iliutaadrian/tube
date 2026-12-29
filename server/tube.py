@@ -166,14 +166,16 @@ def run_ytdlp(cmd, timeout):
     if out.returncode != 0 or not text:
         said = out.stderr.strip()
         _, told, reason = said.rpartition("ERROR:")
+        reason = reason.partition("\n")[0]
+        # Both can quote the cookie file. YouTube's own "confirm you're not a bot" speaks of cookies too, and is shown.
+        if "cookies file" in reason or not told and "cookie" in said.lower():
+            raise RuntimeError("yt-dlp failed. Its message is about cookies, so it is not shown here")
         if not told:
-            # A crash: a traceback, with the reason in its last line. It can quote the cookie file.
-            if "cookie" in said.lower():
-                raise RuntimeError("yt-dlp failed. Its message is about cookies, so it is not shown here")
+            # A crash: a traceback, with the reason in its last line.
             last = said.rpartition("\n")[2]
             reason = "" if "WARNING:" in last else last
         # "[youtube] dQw4w9WgXcQ: Private video", or with the id of a channel instead of a video
-        reason = re.sub(rf"^\[[^\]]+\] (({VID_RE.pattern}|{CHANNEL_RE.pattern}): )?", "", reason.partition("\n")[0].strip())
+        reason = re.sub(rf"^\[[^\]]+\] (({VID_RE.pattern}|{CHANNEL_RE.pattern}): )?", "", reason.strip())
         raise RuntimeError(reason[:300] or "yt-dlp failed")
     return text
 
