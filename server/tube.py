@@ -163,10 +163,11 @@ def run_ytdlp(cmd, timeout):
         raise RuntimeError(f"YouTube did not answer in {timeout} seconds") from None
     text = out.stdout.strip()
     if out.returncode != 0 or not text:
-        reason = out.stderr.rpartition("ERROR:")[2].strip()
+        _, told, reason = out.stderr.strip().rpartition("ERROR:")
         # "[youtube] dQw4w9WgXcQ: Private video", or with the id of a channel instead of a video
-        reason = re.sub(rf"^\[[^\]]+\] (({VID_RE.pattern}|{CHANNEL_RE.pattern}): )?", "", reason)
-        raise RuntimeError(reason[:300] or "yt-dlp failed")
+        reason = re.sub(rf"^\[[^\]]+\] (({VID_RE.pattern}|{CHANNEL_RE.pattern}): )?", "", reason.strip())
+        # Without "ERROR:" it is a crash: a traceback, with the reason in its last line.
+        raise RuntimeError((reason[:300] if told else reason[-300:]) or "yt-dlp failed")
     return text
 
 

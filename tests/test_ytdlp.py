@@ -44,6 +44,14 @@ class Run(unittest.TestCase):
         self.assertEqual(self.failure(python("import sys; sys.exit('yt-dlp: error: no such option: --flat')")),
                          "yt-dlp: error: no such option: --flat")
 
+    def test_a_crash_keeps_its_end(self):
+        """yt-dlp stops with a traceback now and then: the reason stands in its last line."""
+        frame = '  File "/usr/lib/python3/site-packages/yt_dlp/YoutubeDL.py", line 1650, in wrapper\n    return func(self, *args)\n'
+        last = "OSError: [Errno 30] Read-only file system: '/home/bench/.cache/yt-dlp'"
+        crash = "Traceback (most recent call last):\n" + frame * 8 + last
+        reason = self.failure(python(f"import sys; sys.exit({crash!r})"))
+        self.assertEqual((reason, len(reason)), (crash[-300:], 300))
+
     def test_no_output_is_a_failure(self):
         self.assertEqual(self.failure(python("print()")), "yt-dlp failed")
 
